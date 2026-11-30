@@ -3,6 +3,9 @@ export interface Strings {
   refreshIndex: string;
   activeProfile: string;
   noProject: string;
+  initializing: string;
+  initFailed: string;
+  retry: string;
   tabs: {
     beans: string;
     endpoints: string;
@@ -109,6 +112,9 @@ const EN: Strings = {
   refreshIndex: "Refresh Index",
   activeProfile: "Profile",
   noProject: "Open a Spring / Spring Boot project to inspect beans, routes, configuration, data & runtime.",
+  initializing: "Loading Spring project data…",
+  initFailed: "Could not load Spring project data. The host did not respond in time.",
+  retry: "Retry",
   tabs: {
     beans: "Beans & Graph",
     endpoints: "Endpoints",
@@ -216,6 +222,9 @@ const ZH: Strings = {
   refreshIndex: "刷新索引",
   activeProfile: "Profile",
   noProject: "请先打开一个 Spring / Spring Boot 项目以查看 Bean、端点、配置、数据层和运行时状态。",
+  initializing: "正在加载 Spring 项目数据…",
+  initFailed: "无法加载 Spring 项目数据，宿主未及时响应。",
+  retry: "重试",
   tabs: {
     beans: "Bean 与依赖图",
     endpoints: "API 端点",

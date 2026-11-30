@@ -1,12 +1,12 @@
 use crate::boot_metadata::{PropMeta, parse_metadata_json};
 use crate::model::{
-    ActiveStarters, BeanDef, BeanGraphEdge, EventKind, FileFacts, InjectionSite, ResolvedBeanTarget,
-    SpringProjectModel, WiringStatus,
+    ActiveStarters, BeanDef, BeanGraphEdge, EventKind, FileFacts, InjectionSite,
+    ResolvedBeanTarget, SpringProjectModel, WiringStatus,
 };
 use crate::parser_config::{is_spring_config_path, parse_config_file};
 use crate::parser_java::parse_jvm_source;
 use crate::parser_xml::parse_spring_xml;
-use crate::text_util::normalize_relaxed_key;
+use crate::text_util::{normalize_relaxed_key, path_within_root, profile_expression_matches};
 use openidea_plugin::indexing::{Alias, Anchor, Document as IndexDoc, Edges};
 use openidea_plugin::{DependencyNode, Project, host};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -68,7 +68,10 @@ impl ProjectCache {
             model.files.remove(path);
             model.file_hashes.remove(path);
             let clean_root = root.trim_end_matches('/');
-            if let Some(rel) = path.strip_prefix(clean_root).and_then(|s| s.strip_prefix('/')) {
+            if let Some(rel) = path
+                .strip_prefix(clean_root)
+                .and_then(|s| s.strip_prefix('/'))
+            {
                 model.files.remove(rel);
                 model.file_hashes.remove(rel);
             } else if !clean_root.is_empty() && !path.starts_with('/') {
@@ -84,7 +87,14 @@ impl ProjectCache {
         self.invalidate_file_path(root, path);
     }
 
-    pub fn update_file(&mut self, root: &str, path: &str, language: &str, text: &str, active_profile: Option<&str>) {
+    pub fn update_file(
+        &mut self,
+        root: &str,
+        path: &str,
+        language: &str,
+        text: &str,
+        active_profile: Option<&str>,
+    ) {
         self.update_file_lazy(root, path, language, text);
         if let Some(model) = self.projects.get_mut(root) {
             model.ensure_bean_graph(active_profile);
@@ -101,18 +111,24 @@ impl ProjectCache {
     pub fn resolve_root_for_doc(&self, doc_path: &str) -> String {
         self.projects
             .keys()
-            .filter(|r| doc_path.starts_with(r.as_str()))
+            .filter(|r| path_within_root(r, doc_path))
             .max_by_key(|r| r.len())
             .cloned()
             .unwrap_or_else(|| {
                 doc_path
-                    .rsplit_once('/')
+                    .rsplit_once(['/', '\\'])
                     .map(|(dir, _)| dir.to_owned())
                     .unwrap_or_else(|| "/".to_owned())
             })
     }
 
-    pub fn model_for_doc(&mut self, doc_path: &str, doc_lang: &str, doc_text: &str, _active_profile: Option<&str>) -> &SpringProjectModel {
+    pub fn model_for_doc(
+        &mut self,
+        doc_path: &str,
+        doc_lang: &str,
+        doc_text: &str,
+        _active_profile: Option<&str>,
+    ) -> &SpringProjectModel {
         let root = self.resolve_root_for_doc(doc_path);
         self.update_file_lazy(&root, doc_path, doc_lang, doc_text);
         self.projects.get(&root).expect("inserted above")
@@ -128,7 +144,11 @@ impl ProjectCache {
         let root = self.resolve_root_for_doc(doc_path);
         self.update_file_lazy(&root, doc_path, doc_lang, doc_text);
         let model = self.projects.get_mut(&root).expect("inserted above");
-        if model.files.get(doc_path).is_some_and(|f| !f.beans.is_empty()) {
+        if model
+            .files
+            .get(doc_path)
+            .is_some_and(|f| !f.beans.is_empty())
+        {
             model.ensure_bean_graph(active_profile);
         }
         self.projects.get(&root).expect("inserted above")
@@ -137,7 +157,11 @@ impl ProjectCache {
 
 pub fn should_index_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".java") || lower.ends_with(".kt") || lower.ends_with(".kts") || lower.ends_with(".xml") {
+    if lower.ends_with(".java")
+        || lower.ends_with(".kt")
+        || lower.ends_with(".kts")
+        || lower.ends_with(".xml")
+    {
         return true;
     }
     is_spring_config_path(path)
@@ -262,20 +286,21 @@ pub fn scan_project(
         }
     }
 
-    let (mut existing_files, mut existing_hashes) = if !force {
-        cache
-            .projects
-            .get(&root)
-            .map(|m| (m.files.clone(), m.file_hashes.clone()))
-            .unwrap_or_default()
+    // Reuse cached FileFacts in place. Cloning the whole model here made every deferred
+    // rescan temporarily double its memory and copy every parsed bean/endpoint/config entry.
+    let pending_count = if force {
+        candidate_paths.len()
     } else {
-        (BTreeMap::new(), HashMap::new())
+        candidate_paths
+            .iter()
+            .filter(|path| {
+                cache
+                    .projects
+                    .get(&root)
+                    .is_none_or(|model| !model.files.contains_key(path.as_str()))
+            })
+            .count()
     };
-
-    let pending_count = candidate_paths
-        .iter()
-        .filter(|p| force || !existing_files.contains_key(p.as_str()))
-        .count();
 
     if task.is_none() && pending_count > AUTO_TASK_THRESHOLD {
         task = Some(host::begin_task("Indexing Spring project…", true));
@@ -303,12 +328,11 @@ pub fn scan_project(
             }
         }
         if !force
-            && let Some(cached_facts) = existing_files.remove(p)
+            && cache
+                .projects
+                .get(&root)
+                .is_some_and(|model| model.files.contains_key(p))
         {
-            if let Some(h) = existing_hashes.remove(p) {
-                new_hashes.insert(p.clone(), h);
-            }
-            new_files.insert(p.clone(), cached_facts);
             continue;
         }
         if let Ok(text) = project.read_file(p)
@@ -334,8 +358,17 @@ pub fn scan_project(
     let custom_metadata = load_project_metadata(project);
 
     let model = cache.get_or_init(&root);
-    model.files = new_files;
-    model.file_hashes = new_hashes;
+    if force {
+        model.files.clear();
+        model.file_hashes.clear();
+    } else {
+        model.files.retain(|path, _| candidate_paths.contains(path));
+        model
+            .file_hashes
+            .retain(|path, _| candidate_paths.contains(path));
+    }
+    model.files.extend(new_files);
+    model.file_hashes.extend(new_hashes);
     model.starters = starters;
     model.custom_metadata = custom_metadata;
     model.scanned = true;
@@ -348,7 +381,10 @@ pub fn scan_project(
 }
 
 fn is_ignored_build_path(path: &str) -> bool {
-    path.contains("/target/") || path.contains("/build/") || path.contains("/.git/") || path.contains("/node_modules/")
+    path.contains("/target/")
+        || path.contains("/build/")
+        || path.contains("/.git/")
+        || path.contains("/node_modules/")
 }
 
 pub fn detect_starters(project: &Project) -> ActiveStarters {
@@ -372,7 +408,10 @@ pub fn apply_dependency_nodes(s: &mut ActiveStarters, nodes: &[DependencyNode]) 
     for n in nodes {
         let g = n.group.as_str();
         let a = n.artifact.as_str();
-        if g == "org.springframework.boot" && s.spring_boot_version.is_none() && !n.version.is_empty() {
+        if g == "org.springframework.boot"
+            && s.spring_boot_version.is_none()
+            && !n.version.is_empty()
+        {
             s.spring_boot_version = Some(n.version.clone());
         }
         if a.contains("spring-boot-starter-webflux") {
@@ -500,17 +539,11 @@ fn load_project_metadata(project: &Project) -> Vec<PropMeta> {
 }
 
 pub fn bean_matches_profile(bean: &BeanDef, active_profile: Option<&str>) -> bool {
-    if bean.profiles.is_empty() {
-        return true;
-    }
-    let active = active_profile.unwrap_or("default");
-    bean.profiles.iter().any(|expr| {
-        if let Some(neg) = expr.strip_prefix('!') {
-            neg != active
-        } else {
-            expr == active
-        }
-    })
+    bean.profiles.is_empty()
+        || bean
+            .profiles
+            .iter()
+            .any(|expr| profile_expression_matches(expr, active_profile))
 }
 
 pub fn bean_matches_type(bean: &BeanDef, target_type: &str) -> bool {
@@ -519,6 +552,63 @@ pub fn bean_matches_type(bean: &BeanDef, target_type: &str) -> bool {
         || bean.interfaces.iter().any(|i| i == target_type)
         || bean.superclass.as_deref() == Some(target_type)
         || bean.name == target_type
+}
+
+fn resolve_candidates(
+    mut candidates: Vec<&BeanDef>,
+    inj: &InjectionSite,
+) -> (WiringStatus, Vec<ResolvedBeanTarget>) {
+    if let Some((q, _)) = &inj.qualifier {
+        candidates.retain(|b| b.name == *q || b.qualifiers.iter().any(|(bq, _)| bq == q));
+    } else if candidates.len() > 1 && !inj.is_collection_or_provider {
+        // Single-value injection resolves @Primary before the field/parameter name.
+        // Collection/provider injection intentionally retains every matching bean.
+        let primaries: Vec<&BeanDef> = candidates
+            .iter()
+            .copied()
+            .filter(|b| b.is_primary)
+            .collect();
+        if primaries.len() == 1 {
+            candidates = primaries;
+        } else if primaries.is_empty() {
+            let by_name: Vec<&BeanDef> = candidates
+                .iter()
+                .copied()
+                .filter(|b| b.name == inj.field_or_param_name)
+                .collect();
+            if by_name.len() == 1 {
+                candidates = by_name;
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        let status = if !inj.required || inj.is_collection_or_provider {
+            WiringStatus::OptionalMissing
+        } else {
+            WiringStatus::Missing
+        };
+        return (status, Vec::new());
+    }
+
+    let targets: Vec<ResolvedBeanTarget> = candidates
+        .iter()
+        .map(|b| ResolvedBeanTarget {
+            bean_id: b.id.clone(),
+            bean_name: b.name.clone(),
+            class_name: b.class_name.clone(),
+            is_primary: b.is_primary,
+            file: b.file.clone(),
+            range: b.name_range,
+        })
+        .collect();
+
+    let status = if inj.is_collection_or_provider || targets.len() == 1 {
+        WiringStatus::Resolved
+    } else {
+        WiringStatus::Ambiguous
+    };
+    (status, targets)
 }
 
 pub struct BeanLookupIndex<'a> {
@@ -582,57 +672,12 @@ impl<'a> BeanLookupIndex<'a> {
     }
 
     pub fn resolve(&self, inj: &InjectionSite) -> (WiringStatus, Vec<ResolvedBeanTarget>) {
-        let mut candidates: Vec<&BeanDef> = self
+        let candidates: Vec<&BeanDef> = self
             .by_type
             .get(inj.target_type.as_str())
             .cloned()
             .unwrap_or_default();
-
-        if let Some((q, _)) = &inj.qualifier {
-            candidates.retain(|b| b.name == *q || b.qualifiers.iter().any(|(bq, _)| bq == q));
-        } else if candidates.len() > 1 {
-            let by_name: Vec<&BeanDef> = candidates
-                .iter()
-                .copied()
-                .filter(|b| b.name == inj.field_or_param_name)
-                .collect();
-            if by_name.len() == 1 {
-                candidates = by_name;
-            }
-        }
-
-        if candidates.is_empty() {
-            let status = if !inj.required || inj.is_collection_or_provider {
-                WiringStatus::OptionalMissing
-            } else {
-                WiringStatus::Missing
-            };
-            return (status, Vec::new());
-        }
-
-        let primaries: Vec<&BeanDef> = candidates.iter().copied().filter(|b| b.is_primary).collect();
-        if candidates.len() > 1 && primaries.len() == 1 {
-            candidates = primaries;
-        }
-
-        let targets: Vec<ResolvedBeanTarget> = candidates
-            .iter()
-            .map(|b| ResolvedBeanTarget {
-                bean_id: b.id.clone(),
-                bean_name: b.name.clone(),
-                class_name: b.class_name.clone(),
-                is_primary: b.is_primary,
-                file: b.file.clone(),
-                range: b.name_range,
-            })
-            .collect();
-
-        let status = if inj.is_collection_or_provider || targets.len() == 1 {
-            WiringStatus::Resolved
-        } else {
-            WiringStatus::Ambiguous
-        };
-        (status, targets)
+        resolve_candidates(candidates, inj)
     }
 }
 
@@ -641,61 +686,15 @@ pub fn resolve_injection(
     inj: &InjectionSite,
     active_profile: Option<&str>,
 ) -> (WiringStatus, Vec<ResolvedBeanTarget>) {
-    let mut candidates: Vec<&BeanDef> = model
+    let candidates: Vec<&BeanDef> = model
         .files
         .values()
         .flat_map(|f| f.beans.iter())
-        .filter(|b| bean_matches_profile(b, active_profile) && bean_matches_type(b, &inj.target_type))
-        .collect();
-
-    if let Some((q, _)) = &inj.qualifier {
-        candidates.retain(|b| {
-            b.name == *q || b.qualifiers.iter().any(|(bq, _)| bq == q)
-        });
-    } else if candidates.len() > 1 {
-        // Match by field/param name if exact bean name matches
-        let by_name: Vec<&BeanDef> = candidates
-            .iter()
-            .copied()
-            .filter(|b| b.name == inj.field_or_param_name)
-            .collect();
-        if by_name.len() == 1 {
-            candidates = by_name;
-        }
-    }
-
-    if candidates.is_empty() {
-        let status = if !inj.required || inj.is_collection_or_provider {
-            WiringStatus::OptionalMissing
-        } else {
-            WiringStatus::Missing
-        };
-        return (status, Vec::new());
-    }
-
-    let primaries: Vec<&BeanDef> = candidates.iter().copied().filter(|b| b.is_primary).collect();
-    if candidates.len() > 1 && primaries.len() == 1 {
-        candidates = primaries;
-    }
-
-    let targets: Vec<ResolvedBeanTarget> = candidates
-        .iter()
-        .map(|b| ResolvedBeanTarget {
-            bean_id: b.id.clone(),
-            bean_name: b.name.clone(),
-            class_name: b.class_name.clone(),
-            is_primary: b.is_primary,
-            file: b.file.clone(),
-            range: b.name_range,
+        .filter(|b| {
+            bean_matches_profile(b, active_profile) && bean_matches_type(b, &inj.target_type)
         })
         .collect();
-
-    let status = if inj.is_collection_or_provider || targets.len() == 1 {
-        WiringStatus::Resolved
-    } else {
-        WiringStatus::Ambiguous
-    };
-    (status, targets)
+    resolve_candidates(candidates, inj)
 }
 
 impl SpringProjectModel {
@@ -722,8 +721,12 @@ pub fn compute_bean_graph(
 
     for b in model.files.values().flat_map(|f| f.beans.iter()) {
         if bean_matches_profile(b, active_profile) {
-            owner_map.entry(b.name.clone()).or_insert_with(|| b.id.clone());
-            owner_map.entry(b.class_name.clone()).or_insert_with(|| b.id.clone());
+            owner_map
+                .entry(b.name.clone())
+                .or_insert_with(|| b.id.clone());
+            owner_map
+                .entry(b.class_name.clone())
+                .or_insert_with(|| b.id.clone());
         }
     }
 
@@ -740,7 +743,9 @@ pub fn compute_bean_graph(
             if t.bean_id == from_id {
                 continue;
             }
-            adj.entry(from_id.clone()).or_default().push(t.bean_id.clone());
+            adj.entry(from_id.clone())
+                .or_default()
+                .push(t.bean_id.clone());
             edges.push(BeanGraphEdge {
                 from_id: from_id.clone(),
                 to_id: t.bean_id,
@@ -760,7 +765,14 @@ pub fn compute_bean_graph(
     nodes.sort();
     for node in nodes {
         if !state.contains_key(&node) {
-            dfs_cycle(&node, &adj, &mut state, &mut stack, &mut cycles, &mut cycle_edge_pairs);
+            dfs_cycle(
+                &node,
+                &adj,
+                &mut state,
+                &mut stack,
+                &mut cycles,
+                &mut cycle_edge_pairs,
+            );
         }
     }
 
@@ -817,15 +829,18 @@ pub fn build_document_index_edges(doc: &IndexDoc, root: &str, cache: &mut Projec
     }
     let lang = detect_language_from_path(&doc.path);
     let hash = content_hash(&doc.text);
-    let cached_hit = cache
-        .projects
-        .get(root)
-        .is_some_and(|m| m.file_hashes.get(&doc.path) == Some(&hash) && m.files.contains_key(&doc.path));
+    let cached_hit = cache.projects.get(root).is_some_and(|m| {
+        m.file_hashes.get(&doc.path) == Some(&hash) && m.files.contains_key(&doc.path)
+    });
     if !cached_hit {
         let parsed = parse_file(&doc.path, lang, &doc.text);
         cache.insert_file_facts(root, &doc.path, hash, parsed);
     }
-    let Some(facts) = cache.projects.get(root).and_then(|m| m.files.get(&doc.path)) else {
+    let Some(facts) = cache
+        .projects
+        .get(root)
+        .and_then(|m| m.files.get(&doc.path))
+    else {
         return Edges::default();
     };
 
@@ -1000,6 +1015,70 @@ mod tests {
     }
 
     #[test]
+    fn primary_precedes_name_fallback_and_optional_is_single_valued() {
+        let mut cache = ProjectCache::default();
+        cache.update_file_lazy(
+            "/p",
+            "/p/Repos.java",
+            "java",
+            "@Repository(\"repo\") class NamedRepo implements Repo {}\n@Repository(\"other\") @Primary class PrimaryRepo implements Repo {}",
+        );
+        cache.update_file_lazy(
+            "/p",
+            "/p/Service.java",
+            "java",
+            "@Service class Service { @Autowired Repo repo; @Autowired Optional<Repo> optional; @Autowired List<Repo> all; }",
+        );
+        let model = cache.projects.get("/p").unwrap();
+        let injections = &model.files.get("/p/Service.java").unwrap().injections;
+        let lookup = BeanLookupIndex::build(model, None);
+
+        let (status, targets) = lookup.resolve(&injections[0]);
+        assert_eq!(status, WiringStatus::Resolved);
+        assert_eq!(targets[0].class_name, "PrimaryRepo");
+        let (optional_status, optional_targets) = resolve_injection(model, &injections[1], None);
+        assert_eq!(optional_status, WiringStatus::Resolved);
+        assert_eq!(optional_targets.len(), 1);
+        assert_eq!(optional_targets[0].class_name, "PrimaryRepo");
+        let (list_status, list_targets) = lookup.resolve(&injections[2]);
+        assert_eq!(list_status, WiringStatus::Resolved);
+        assert_eq!(list_targets.len(), 2);
+
+        let mut ambiguous_cache = ProjectCache::default();
+        ambiguous_cache.update_file_lazy(
+            "/p",
+            "/p/Repos.java",
+            "java",
+            "@Repository(\"one\") class OneRepo implements Repo {}\n@Repository(\"two\") class TwoRepo implements Repo {}",
+        );
+        ambiguous_cache.update_file_lazy(
+            "/p",
+            "/p/Service.java",
+            "java",
+            "@Service class Service { @Autowired Optional<Repo> optional; }",
+        );
+        let ambiguous_model = ambiguous_cache.projects.get("/p").unwrap();
+        let optional = &ambiguous_model
+            .files
+            .get("/p/Service.java")
+            .unwrap()
+            .injections[0];
+        let (status, targets) = resolve_injection(ambiguous_model, optional, None);
+        assert_eq!(status, WiringStatus::Ambiguous);
+        assert_eq!(targets.len(), 2);
+    }
+
+    #[test]
+    fn cached_roots_do_not_match_sibling_prefixes() {
+        let mut cache = ProjectCache::default();
+        cache.get_or_init("/p");
+        cache.get_or_init("/p/nested");
+        assert_eq!(cache.resolve_root_for_doc("/p/nested/A.java"), "/p/nested");
+        assert_eq!(cache.resolve_root_for_doc("/p2/A.java"), "/p2");
+        assert_eq!(cache.resolve_root_for_doc("C:\\p2\\A.java"), "C:\\p2");
+    }
+
+    #[test]
     fn bean_graph_scales_linearly_with_hundreds_of_beans_and_injections() {
         let mut cache = ProjectCache::default();
         let mut model = SpringProjectModel {
@@ -1027,7 +1106,10 @@ mod tests {
 
     #[test]
     fn large_file_guard_and_non_spring_prefilter() {
-        let huge = format!("@Service\npublic class Huge {{\n{}\n}}\n", "int x = 1;\n".repeat(120_000));
+        let huge = format!(
+            "@Service\npublic class Huge {{\n{}\n}}\n",
+            "int x = 1;\n".repeat(120_000)
+        );
         assert!(huge.len() > MAX_PARSE_BYTES);
         let huge_facts = parse_file("/p/Huge.java", "java", &huge);
         assert!(huge_facts.beans.is_empty());
@@ -1039,10 +1121,18 @@ mod tests {
         assert!(pojo_facts.endpoints.is_empty());
 
         let spring_svc = "@Service\npublic class MySvc {}\n";
-        assert_eq!(parse_file("/p/MySvc.java", "java", spring_svc).beans.len(), 1);
+        assert_eq!(
+            parse_file("/p/MySvc.java", "java", spring_svc).beans.len(),
+            1
+        );
 
         let spring_repo = "public interface MyRepo extends JpaRepository<User, Long> {}\n";
-        assert_eq!(parse_file("/p/MyRepo.java", "java", spring_repo).repositories.len(), 1);
+        assert_eq!(
+            parse_file("/p/MyRepo.java", "java", spring_repo)
+                .repositories
+                .len(),
+            1
+        );
 
         let webflux = "class R { RouterFunction<?> f() { return route().GET(\"/hi\", r -> null).build(); } }\n";
         assert_eq!(parse_file("/p/R.java", "java", webflux).endpoints.len(), 1);

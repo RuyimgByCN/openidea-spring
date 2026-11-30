@@ -1,15 +1,15 @@
 use crate::data_jpa::extract_query_params;
 use crate::model::{
-    BeanDef, BeanStereotype, ConfigPropClass, ConfigPropField, EndpointDef, EndpointKind, EntityDef,
-    EntityField, EventKind, EventSite, FileFacts, InjectionKind, InjectionSite, LinkTargetSite,
-    PathVarParam, ProfileRefSite, ProxyIssueKind, ProxyIssueSite, QuerySite, RepositoryDef,
-    RepositoryMethod, ScheduledSite, SpelSite, ValueExprSite,
+    BeanDef, BeanStereotype, ConfigPropClass, ConfigPropField, EndpointDef, EndpointKind,
+    EntityDef, EntityField, EventKind, EventSite, FileFacts, InjectionKind, InjectionSite,
+    LinkTargetSite, PathVarParam, ProfileRefSite, ProxyIssueKind, ProxyIssueSite, QuerySite,
+    RepositoryDef, RepositoryMethod, ScheduledSite, SpelSite, ValueExprSite,
 };
 use crate::parser_xml::extract_placeholders;
 use crate::text_util::{
     LineIndex, simple_type_name, to_kebab_case, to_lower_camel_case, unwrap_container_type,
 };
-use openidea_plugin::{Range, TextEdit};
+use openidea_plugin::{Position, Range, TextEdit};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug)]
@@ -142,7 +142,11 @@ fn extract_package(text: &str) -> String {
         let t = line.trim();
         if let Some(rest) = t.strip_prefix("package ") {
             let pkg = rest.trim_end_matches(';').trim();
-            if !pkg.is_empty() && pkg.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_') {
+            if !pkg.is_empty()
+                && pkg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+            {
                 return pkg.to_owned();
             }
         }
@@ -227,7 +231,11 @@ fn process_class(
             qualifiers: qualifiers.clone(),
             profiles: profiles.clone(),
             conditions: conditions.clone(),
-            interfaces: cls.implements_list.iter().map(|s| simple_type_name(s)).collect(),
+            interfaces: cls
+                .implements_list
+                .iter()
+                .map(|s| simple_type_name(s))
+                .collect(),
             superclass: cls.extends_list.first().map(|s| simple_type_name(s)),
             factory_bean: None,
             file: path.to_owned(),
@@ -237,7 +245,14 @@ fn process_class(
         });
     }
 
-    let members = parse_members(text, cls.body_start, cls.body_end, &cls.name, is_kotlin, idx);
+    let members = parse_members(
+        text,
+        cls.body_start,
+        cls.body_end,
+        &cls.name,
+        is_kotlin,
+        idx,
+    );
 
     // @ConfigurationProperties
     if let Some(cp_ann) = find_ann(&cls.annotations, "ConfigurationProperties") {
@@ -328,7 +343,8 @@ fn process_class(
 
     // Spring Data Repository
     if cls.kind == "interface"
-        && let Some((base_repo, entity_t, id_t)) = detect_repository_super(&cls.extends_list, &cls.implements_list)
+        && let Some((base_repo, entity_t, id_t)) =
+            detect_repository_super(&cls.extends_list, &cls.implements_list)
     {
         let mut repo_methods = Vec::new();
         for m in &members {
@@ -339,9 +355,8 @@ fn process_class(
                 .params
                 .iter()
                 .filter_map(|p| {
-                    find_ann(&p.annotations, "Param").and_then(|a| {
-                        extract_string_attr_with_range(text, idx, a, &["value"])
-                    })
+                    find_ann(&p.annotations, "Param")
+                        .and_then(|a| extract_string_attr_with_range(text, idx, a, &["value"]))
                 })
                 .collect();
             let query = find_ann(&m.annotations, "Query")
@@ -351,7 +366,8 @@ fn process_class(
                     let native = a.name == "NativeQuery"
                         || a.raw_args.contains("nativeQuery = true")
                         || a.raw_args.contains("nativeQuery=true");
-                    let (named_params, positional_max) = extract_query_params(&qtext, text, qrange, idx);
+                    let (named_params, positional_max) =
+                        extract_query_params(&qtext, text, qrange, idx);
                     Some(QuerySite {
                         query: qtext,
                         native,
@@ -456,7 +472,8 @@ fn process_class(
         }
     }
 
-    let class_is_controller = has_ann(&cls.annotations, "RestController") || has_ann(&cls.annotations, "Controller");
+    let class_is_controller =
+        has_ann(&cls.annotations, "RestController") || has_ann(&cls.annotations, "Controller");
     let class_is_http_exchange = has_ann(&cls.annotations, "HttpExchange");
     let feign_ann = find_ann(&cls.annotations, "FeignClient");
     let class_mapping_ann = find_ann(&cls.annotations, "RequestMapping")
@@ -501,7 +518,8 @@ fn process_class(
         }
 
         if m.is_ctor {
-            let is_autowired = has_ann(&m.annotations, "Autowired") || has_ann(&m.annotations, "Inject");
+            let is_autowired =
+                has_ann(&m.annotations, "Autowired") || has_ann(&m.annotations, "Inject");
             if (is_autowired || single_ctor_implicit) && stereotype.is_some() {
                 for p in &m.params {
                     if has_ann(&p.annotations, "Value") {
@@ -539,7 +557,9 @@ fn process_class(
             let bean_name = explicit_name.unwrap_or_else(|| m.name.clone());
             let name_range = idx.range_from_bytes(text, m.name_start, m.name_end);
             if !seen_bean_names.insert(bean_name.clone()) {
-                facts.duplicate_bean_methods.push((bean_name.clone(), name_range));
+                facts
+                    .duplicate_bean_methods
+                    .push((bean_name.clone(), name_range));
             }
             let ret_simple = simple_type_name(&m.return_or_field_type);
             facts.beans.push(BeanDef {
@@ -554,7 +574,13 @@ fn process_class(
                 is_lazy: has_ann(&m.annotations, "Lazy"),
                 proxy_bean_methods: true,
                 qualifiers: extract_qualifiers(text, idx, &m.annotations),
-                profiles: extract_profiles(path, text, idx, &m.annotations, &mut facts.profile_refs),
+                profiles: extract_profiles(
+                    path,
+                    text,
+                    idx,
+                    &m.annotations,
+                    &mut facts.profile_refs,
+                ),
                 conditions: extract_conditions(&m.annotations),
                 interfaces: Vec::new(),
                 superclass: None,
@@ -754,7 +780,9 @@ fn process_class(
                 } else {
                     &["condition", "unless", "key"]
                 };
-                if let Some((expr, range)) = extract_string_attr_with_range(text, idx, ann, attr_keys) {
+                if let Some((expr, range)) =
+                    extract_string_attr_with_range(text, idx, ann, attr_keys)
+                {
                     push_spel_site(path, text, idx, &expr, range, facts);
                 }
             }
@@ -878,7 +906,9 @@ fn find_unqualified_call(body: &str, name: &str) -> Option<usize> {
         let prev = abs.checked_sub(1).and_then(|i| bytes.get(i).copied());
         let is_unqualified = match prev {
             None => true,
-            Some(b) if b.is_ascii_whitespace() || matches!(b, b';' | b'{' | b'(' | b'=' | b'!') => true,
+            Some(b) if b.is_ascii_whitespace() || matches!(b, b';' | b'{' | b'(' | b'=' | b'!') => {
+                true
+            }
             Some(b'.') => body[..abs].trim_end_matches('.').ends_with("this"),
             _ => false,
         };
@@ -891,7 +921,10 @@ fn find_unqualified_call(body: &str, name: &str) -> Option<usize> {
 }
 
 fn scan_webflux_routes(path: &str, text: &str, idx: &LineIndex, facts: &mut FileFacts) {
-    if !text.contains("RouterFunction") && !text.contains("router {") && !text.contains("coRouter {") {
+    if !text.contains("RouterFunction")
+        && !text.contains("router {")
+        && !text.contains("coRouter {")
+    {
         return;
     }
     for method in ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"] {
@@ -900,7 +933,9 @@ fn scan_webflux_routes(path: &str, text: &str, idx: &LineIndex, facts: &mut File
         while let Some(rel) = text[from..].find(&pattern) {
             let abs = from + rel;
             let after = &text[abs + pattern.len()..];
-            if let Some((route_path, p_start, p_end)) = first_string_literal_with_offsets(after, abs + pattern.len()) {
+            if let Some((route_path, p_start, p_end)) =
+                first_string_literal_with_offsets(after, abs + pattern.len())
+            {
                 let range = idx.range_from_bytes(text, p_start, p_end);
                 facts.endpoints.push(EndpointDef {
                     methods: vec![method.to_owned()],
@@ -927,12 +962,20 @@ fn scan_webflux_routes(path: &str, text: &str, idx: &LineIndex, facts: &mut File
         let mut kfrom = 0usize;
         while let Some(rel) = text[kfrom..].find(&kt_pattern) {
             let abs = kfrom + rel;
-            let prev = abs.checked_sub(1).and_then(|i| text.as_bytes().get(i).copied());
+            let prev = abs
+                .checked_sub(1)
+                .and_then(|i| text.as_bytes().get(i).copied());
             if prev.is_none_or(|b| b != b'.' && !b.is_ascii_alphanumeric()) {
                 let after = &text[abs + method.len() + 1..];
-                if let Some((route_path, p_start, p_end)) = first_string_literal_with_offsets(after, abs + method.len() + 1) {
+                if let Some((route_path, p_start, p_end)) =
+                    first_string_literal_with_offsets(after, abs + method.len() + 1)
+                {
                     let range = idx.range_from_bytes(text, p_start, p_end);
-                    if !facts.endpoints.iter().any(|e| e.range == range && e.methods == [method]) {
+                    if !facts
+                        .endpoints
+                        .iter()
+                        .any(|e| e.range == range && e.methods == [method])
+                    {
                         facts.endpoints.push(EndpointDef {
                             methods: vec![method.to_owned()],
                             raw_path: route_path.clone(),
@@ -972,11 +1015,7 @@ fn first_string_literal_with_offsets(slice: &str, base: usize) -> Option<(String
             continue;
         }
         if bytes[i] == b'"' {
-            return Some((
-                trimmed[1..i].to_owned(),
-                base + lead + 1,
-                base + lead + i,
-            ));
+            return Some((trimmed[1..i].to_owned(), base + lead + 1, base + lead + i));
         }
         i += 1;
     }
@@ -1006,10 +1045,10 @@ fn push_injection(
         || raw_type.starts_with("Set<")
         || raw_type.starts_with("Collection<")
         || raw_type.starts_with("Map<")
-        || raw_type.starts_with("ObjectProvider<")
-        || raw_type.starts_with("Optional<");
+        || raw_type.starts_with("ObjectProvider<");
     let qualifier = find_ann(anns, "Qualifier")
         .or_else(|| find_ann(anns, "Resource"))
+        .or_else(|| find_ann(anns, "Named"))
         .and_then(|a| extract_string_attr_with_range(text, idx, a, &["value", "name"]));
     let required = !is_optional_wrapper && extract_required(anns);
 
@@ -1034,9 +1073,27 @@ fn push_injection(
 fn is_primitive_or_string(ty: &str) -> bool {
     matches!(
         ty,
-        "String" | "Int" | "Integer" | "Long" | "Boolean" | "Double" | "Float" | "Short" | "Byte"
-            | "Char" | "Character" | "int" | "long" | "boolean" | "double" | "float" | "short"
-            | "byte" | "char" | "void" | "Unit"
+        "String"
+            | "Int"
+            | "Integer"
+            | "Long"
+            | "Boolean"
+            | "Double"
+            | "Float"
+            | "Short"
+            | "Byte"
+            | "Char"
+            | "Character"
+            | "int"
+            | "long"
+            | "boolean"
+            | "double"
+            | "float"
+            | "short"
+            | "byte"
+            | "char"
+            | "void"
+            | "Unit"
     )
 }
 
@@ -1051,7 +1108,9 @@ fn extract_ann_value_and_links(
         extract_value_annotation_site(path, text, idx, ann, facts);
     } else if ann.name == "ConditionalOnProperty" {
         let prefix = extract_string_attr(ann, &["prefix"]).unwrap_or_default();
-        if let Some((raw_name, range)) = extract_string_attr_with_range(text, idx, ann, &["value", "name"]) {
+        if let Some((raw_name, range)) =
+            extract_string_attr_with_range(text, idx, ann, &["value", "name"])
+        {
             let full = if prefix.is_empty() {
                 raw_name.clone()
             } else {
@@ -1152,7 +1211,10 @@ fn detect_stereotype(anns: &[ParsedAnnotation]) -> Option<BeanStereotype> {
     if has_ann(anns, "RestController") {
         return Some(BeanStereotype::RestController);
     }
-    if has_ann(anns, "Controller") || has_ann(anns, "ControllerAdvice") || has_ann(anns, "RestControllerAdvice") {
+    if has_ann(anns, "Controller")
+        || has_ann(anns, "ControllerAdvice")
+        || has_ann(anns, "RestControllerAdvice")
+    {
         return Some(BeanStereotype::Controller);
     }
     if has_ann(anns, "Service") {
@@ -1179,7 +1241,10 @@ fn detect_stereotype(anns: &[ParsedAnnotation]) -> Option<BeanStereotype> {
     None
 }
 
-fn extract_bean_name_from_stereotype(anns: &[ParsedAnnotation], st: BeanStereotype) -> Option<String> {
+fn extract_bean_name_from_stereotype(
+    anns: &[ParsedAnnotation],
+    st: BeanStereotype,
+) -> Option<String> {
     let ann_name = match st {
         BeanStereotype::Component => "Component",
         BeanStereotype::Service => "Service",
@@ -1201,14 +1266,19 @@ fn extract_scope(anns: &[ParsedAnnotation]) -> String {
 
 fn extract_proxy_bean_methods(anns: &[ParsedAnnotation]) -> bool {
     if let Some(cfg) = find_ann(anns, "Configuration")
-        && (cfg.raw_args.contains("proxyBeanMethods = false") || cfg.raw_args.contains("proxyBeanMethods=false"))
+        && (cfg.raw_args.contains("proxyBeanMethods = false")
+            || cfg.raw_args.contains("proxyBeanMethods=false"))
     {
         return false;
     }
     true
 }
 
-fn extract_qualifiers(text: &str, idx: &LineIndex, anns: &[ParsedAnnotation]) -> Vec<(String, Range)> {
+fn extract_qualifiers(
+    text: &str,
+    idx: &LineIndex,
+    anns: &[ParsedAnnotation],
+) -> Vec<(String, Range)> {
     anns.iter()
         .filter(|a| a.name == "Qualifier")
         .filter_map(|a| extract_string_attr_with_range(text, idx, a, &["value"]))
@@ -1258,7 +1328,10 @@ fn extract_required(anns: &[ParsedAnnotation]) -> bool {
     true
 }
 
-fn detect_repository_super(extends: &[String], implements: &[String]) -> Option<(String, String, String)> {
+fn detect_repository_super(
+    extends: &[String],
+    implements: &[String],
+) -> Option<(String, String, String)> {
     const REPO_BASES: &[&str] = &[
         "JpaRepository",
         "CrudRepository",
@@ -1291,7 +1364,13 @@ fn extract_method_endpoint(
     m: &MemberDecl,
     class_http_exchange: bool,
     class_feign: bool,
-) -> Option<(EndpointKind, Vec<String>, Vec<String>, Option<String>, Option<String>)> {
+) -> Option<(
+    EndpointKind,
+    Vec<String>,
+    Vec<String>,
+    Option<String>,
+    Option<String>,
+)> {
     let mapping_defs = [
         ("GetMapping", "GET", EndpointKind::Mvc),
         ("PostMapping", "POST", EndpointKind::Mvc),
@@ -1317,7 +1396,11 @@ fn extract_method_endpoint(
             return Some((
                 kind,
                 vec![http_m.to_owned()],
-                if paths.is_empty() { vec![String::new()] } else { paths },
+                if paths.is_empty() {
+                    vec![String::new()]
+                } else {
+                    paths
+                },
                 extract_string_attr(ann, &["consumes", "contentType"]),
                 extract_string_attr(ann, &["produces", "accept"]),
             ));
@@ -1338,7 +1421,11 @@ fn extract_method_endpoint(
         return Some((
             kind,
             methods,
-            if paths.is_empty() { vec![String::new()] } else { paths },
+            if paths.is_empty() {
+                vec![String::new()]
+            } else {
+                paths
+            },
             extract_string_attr(ann, &["consumes", "contentType"]),
             extract_string_attr(ann, &["produces", "accept"]),
         ));
@@ -1483,7 +1570,9 @@ fn find_named_string_arg(raw: &str, key: &str) -> Option<(String, usize, usize)>
             let ws = rest.len() - rest.trim_start().len();
             if rest[ws..].starts_with('=') {
                 let eq_after = after_key + ws + 1;
-                if let Some((val, s, e)) = first_string_literal_with_offsets(&raw[eq_after..], eq_after) {
+                if let Some((val, s, e)) =
+                    first_string_literal_with_offsets(&raw[eq_after..], eq_after)
+                {
                     return Some((val, s, e));
                 }
             }
@@ -1556,7 +1645,11 @@ fn extract_all_string_literals_raw(raw: &str) -> Vec<(String, (usize, usize))> {
     out
 }
 
-fn extract_all_string_literals(text: &str, idx: &LineIndex, ann: &ParsedAnnotation) -> Vec<(String, Range)> {
+fn extract_all_string_literals(
+    text: &str,
+    idx: &LineIndex,
+    ann: &ParsedAnnotation,
+) -> Vec<(String, Range)> {
     extract_all_string_literals_raw(&ann.raw_args)
         .into_iter()
         .map(|(s, (a, b))| {
@@ -1612,7 +1705,9 @@ fn skip_string_or_comment(text: &str, i: usize) -> Option<usize> {
         return Some(end);
     }
     if b[i..].starts_with(b"\"\"\"") {
-        let end = text[i + 3..].find("\"\"\"").map_or(b.len(), |p| i + 3 + p + 3);
+        let end = text[i + 3..]
+            .find("\"\"\"")
+            .map_or(b.len(), |p| i + 3 + p + 3);
         return Some(end);
     }
     if b[i] == b'"' {
@@ -1684,7 +1779,11 @@ fn read_annotation(text: &str, at_idx: usize) -> Option<ParsedAnnotation> {
     }
     let full = &text[name_start..i];
     let after_colon = full.rsplit(':').next().unwrap_or(full);
-    let simple = after_colon.rsplit('.').next().unwrap_or(after_colon).to_owned();
+    let simple = after_colon
+        .rsplit('.')
+        .next()
+        .unwrap_or(after_colon)
+        .to_owned();
 
     let after_ws = skip_ws_and_comments(text, i);
     if b.get(after_ws) == Some(&b'(')
@@ -1762,7 +1861,18 @@ fn find_top_classes(text: &str, is_kotlin: bool, idx: &LineIndex) -> Vec<ClassHe
                 pending_final = true;
                 continue;
             }
-            if matches!(word, "public" | "private" | "protected" | "abstract" | "static" | "sealed" | "open" | "data" | "internal") {
+            if matches!(
+                word,
+                "public"
+                    | "private"
+                    | "protected"
+                    | "abstract"
+                    | "static"
+                    | "sealed"
+                    | "open"
+                    | "data"
+                    | "internal"
+            ) {
                 continue;
             }
             if matches!(word, "class" | "interface" | "record" | "enum") && brace_depth <= 1 {
@@ -1777,9 +1887,7 @@ fn find_top_classes(text: &str, is_kotlin: bool, idx: &LineIndex) -> Vec<ClassHe
                     continue;
                 }
                 let cls_name = text[name_start..name_end].to_owned();
-                let decl_start = pending_anns
-                    .first()
-                    .map_or(word_start, |a| a.start_byte);
+                let decl_start = pending_anns.first().map_or(word_start, |a| a.start_byte);
 
                 // Skip generics `<...>`
                 cur = skip_ws_and_comments(text, name_end);
@@ -1818,9 +1926,11 @@ fn find_top_classes(text: &str, is_kotlin: bool, idx: &LineIndex) -> Vec<ClassHe
                     header_end += 1;
                 }
                 if header_end < b.len() && b[header_end] == b'{' {
-                    let body_end = find_matching_delim(text, header_end, b'{', b'}').unwrap_or(b.len());
+                    let body_end =
+                        find_matching_delim(text, header_end, b'{', b'}').unwrap_or(b.len());
                     let header_clause = &text[cur..header_end];
-                    let (extends_list, implements_list) = parse_supertypes(header_clause, is_kotlin);
+                    let (extends_list, implements_list) =
+                        parse_supertypes(header_clause, is_kotlin);
                     out.push(ClassHeader {
                         annotations: std::mem::take(&mut pending_anns),
                         kind: word.to_owned(),
@@ -2019,14 +2129,24 @@ fn parse_members(
                         cur = decl_end;
                         break;
                     }
-                    if is_kotlin && b[cur] == b'\n' && header_tokens.iter().any(|(t, _, _)| t == "fun") {
+                    if is_kotlin
+                        && b[cur] == b'\n'
+                        && header_tokens.iter().any(|(t, _, _)| t == "fun")
+                    {
                         decl_end = cur;
                         break;
                     }
                     cur += 1;
                 }
                 if let Some((mname, ns, ne, rtype, is_ctor, is_priv, is_fin, mod_range)) =
-                    interpret_callable_header(&header_tokens, class_name, &kt_ret, is_kotlin, text, idx)
+                    interpret_callable_header(
+                        &header_tokens,
+                        class_name,
+                        &kt_ret,
+                        is_kotlin,
+                        text,
+                        idx,
+                    )
                 {
                     out.push(MemberDecl {
                         annotations: std::mem::take(&mut pending_anns),
@@ -2133,7 +2253,9 @@ fn parse_members(
         }
 
         // Read identifier or type token including `<...>`
-        if c.is_ascii_alphanumeric() || matches!(c, b'_' | b'<' | b'>' | b'.' | b':' | b'[' | b']' | b'?') {
+        if c.is_ascii_alphanumeric()
+            || matches!(c, b'_' | b'<' | b'>' | b'.' | b':' | b'[' | b']' | b'?')
+        {
             if header_start.is_none() {
                 header_start = Some(i);
             }
@@ -2149,7 +2271,8 @@ fn parse_members(
                 }
             }
             while i < body_end
-                && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'_' | b'.' | b'?' | b'[' | b']'))
+                && (b[i].is_ascii_alphanumeric()
+                    || matches!(b[i], b'_' | b'.' | b'?' | b'[' | b']'))
             {
                 i += 1;
             }
@@ -2172,13 +2295,25 @@ fn interpret_callable_header(
     is_kotlin: bool,
     text: &str,
     idx: &LineIndex,
-) -> Option<(String, usize, usize, String, bool, bool, bool, Option<Range>)> {
+) -> Option<(
+    String,
+    usize,
+    usize,
+    String,
+    bool,
+    bool,
+    bool,
+    Option<Range>,
+)> {
     if tokens.is_empty() {
         return None;
     }
     let last = tokens.last()?;
     // Avoid misinterpreting control keywords like `if (...)` if any leaked
-    if matches!(last.0.as_str(), "if" | "for" | "while" | "switch" | "catch" | "return") {
+    if matches!(
+        last.0.as_str(),
+        "if" | "for" | "while" | "switch" | "catch" | "return"
+    ) {
         return None;
     }
     let is_priv = tokens.iter().any(|(t, _, _)| t == "private");
@@ -2190,7 +2325,11 @@ fn interpret_callable_header(
     let is_ctor = last.0 == class_name || (is_kotlin && last.0 == "constructor");
 
     let rtype = if is_kotlin {
-        if kt_ret.is_empty() { "Unit".to_owned() } else { kt_ret.to_owned() }
+        if kt_ret.is_empty() {
+            "Unit".to_owned()
+        } else {
+            kt_ret.to_owned()
+        }
     } else if is_ctor {
         class_name.to_owned()
     } else {
@@ -2203,7 +2342,16 @@ fn interpret_callable_header(
         }
         r
     };
-    Some((last.0.clone(), last.1, last.2, rtype, is_ctor, is_priv, is_fin, mod_range))
+    Some((
+        last.0.clone(),
+        last.1,
+        last.2,
+        rtype,
+        is_ctor,
+        is_priv,
+        is_fin,
+        mod_range,
+    ))
 }
 
 fn interpret_field_header(
@@ -2211,7 +2359,17 @@ fn interpret_field_header(
     is_kotlin: bool,
     text: &str,
     idx: &LineIndex,
-) -> Option<(String, usize, usize, String, Range, bool, bool, bool, Option<Range>)> {
+) -> Option<(
+    String,
+    usize,
+    usize,
+    String,
+    Range,
+    bool,
+    bool,
+    bool,
+    Option<Range>,
+)> {
     if tokens.len() < 2 {
         return None;
     }
@@ -2453,14 +2611,50 @@ fn field_decl_has_unsafe_syntax(text: &str, decl_start: usize, decl_end: usize) 
     false
 }
 
-/// Refactoring: Convert all `@Autowired` field injections in a Java class to clean constructor injection.
+fn java_string_literal(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Refactoring: Convert all field injections in the first convertible Java class.
+/// Kept for API compatibility; editor integrations should use the caret-aware variant.
 pub fn convert_field_injection_to_constructor(text: &str) -> Option<Vec<TextEdit>> {
+    convert_field_injection_to_constructor_impl(text, None)
+}
+
+/// Converts only the class containing `caret`, avoiding edits to an unrelated earlier class.
+pub fn convert_field_injection_to_constructor_at(
+    text: &str,
+    caret: Position,
+) -> Option<Vec<TextEdit>> {
+    convert_field_injection_to_constructor_impl(text, Some(caret))
+}
+
+fn convert_field_injection_to_constructor_impl(
+    text: &str,
+    caret: Option<Position>,
+) -> Option<Vec<TextEdit>> {
     let idx = LineIndex::new(text);
     let classes = find_top_classes(text, false, &idx);
+    let caret_byte = caret.map(|position| idx.pos_to_byte(text, position));
 
     let mut chosen = None;
     for cls in &classes {
-        if cls.kind != "class" {
+        if cls.kind != "class"
+            || caret_byte.is_some_and(|byte| byte < cls.decl_start || byte > cls.body_end)
+        {
             continue;
         }
         let members = parse_members(text, cls.body_start, cls.body_end, &cls.name, false, &idx);
@@ -2475,6 +2669,9 @@ pub fn convert_field_injection_to_constructor(text: &str) -> Option<Vec<TextEdit
             chosen = Some((cls, members));
             break;
         }
+        if caret_byte.is_some() {
+            return None;
+        }
     }
     let (cls, members) = chosen?;
 
@@ -2486,8 +2683,22 @@ pub fn convert_field_injection_to_constructor(text: &str) -> Option<Vec<TextEdit
     if cls.annotations.iter().any(|a| {
         matches!(
             a.name.as_str(),
-            "NoArgsConstructor" | "AllArgsConstructor" | "RequiredArgsConstructor" | "Data" | "Value" | "Builder"
+            "NoArgsConstructor"
+                | "AllArgsConstructor"
+                | "RequiredArgsConstructor"
+                | "Data"
+                | "Value"
+                | "Builder"
         )
+    }) {
+        return None;
+    }
+    // A generated constructor must initialize every blank final instance field, not only injected ones.
+    if members.iter().any(|m| {
+        m.is_field
+            && !m.is_static
+            && m.is_final
+            && !field_decl_has_unsafe_syntax(text, m.decl_start, m.decl_end)
     }) {
         return None;
     }
@@ -2511,19 +2722,32 @@ pub fn convert_field_injection_to_constructor(text: &str) -> Option<Vec<TextEdit
         if m.is_final
             || m.return_or_field_type.is_empty()
             || m.name.is_empty()
-            || !m.name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+            || !m
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
         {
             return None;
         }
-        if find_ann(&m.annotations, "Autowired")
-            .is_some_and(|a| a.raw_args.replace([' ', '\t', '\n', '\r'], "").contains("required=false"))
-        {
+        if find_ann(&m.annotations, "Autowired").is_some_and(|a| {
+            a.raw_args
+                .replace([' ', '\t', '\n', '\r'], "")
+                .contains("required=false")
+        }) {
             return None;
         }
         if field_decl_has_unsafe_syntax(text, m.decl_start, m.decl_end) {
             return None;
         }
     }
+
+    let needs_qualifier_import = field_injections.iter().any(|m| {
+        find_ann(&m.annotations, "Qualifier").is_none()
+            && find_ann(&m.annotations, "Resource")
+                .or_else(|| find_ann(&m.annotations, "Named"))
+                .and_then(|ann| extract_string_attr(ann, &["value", "name"]))
+                .is_some()
+    });
 
     let mut edits = Vec::new();
     let mut ctor_params = Vec::new();
@@ -2532,12 +2756,19 @@ pub fn convert_field_injection_to_constructor(text: &str) -> Option<Vec<TextEdit
 
     for m in &field_injections {
         last_field_end = last_field_end.max(m.decl_end);
-        // Remove `@Autowired` / `@Inject` / `@Resource` annotation on the field
+        // Remove injection annotations whose semantics are moved to constructor parameters.
         for ann in &m.annotations {
-            if matches!(ann.name.as_str(), "Autowired" | "Inject" | "Resource") {
+            if matches!(
+                ann.name.as_str(),
+                "Autowired" | "Inject" | "Resource" | "Named"
+            ) {
                 // Remove line whitespace after annotation if it's on its own line
                 let mut remove_end = ann.end_byte;
-                while text.as_bytes().get(remove_end).is_some_and(|b| *b == b' ' || *b == b'\t') {
+                while text
+                    .as_bytes()
+                    .get(remove_end)
+                    .is_some_and(|b| *b == b' ' || *b == b'\t')
+                {
                     remove_end += 1;
                 }
                 if text.as_bytes().get(remove_end) == Some(&b'\r') {
@@ -2545,7 +2776,11 @@ pub fn convert_field_injection_to_constructor(text: &str) -> Option<Vec<TextEdit
                 }
                 if text.as_bytes().get(remove_end) == Some(&b'\n') {
                     remove_end += 1;
-                    while text.as_bytes().get(remove_end).is_some_and(|b| *b == b' ' || *b == b'\t') {
+                    while text
+                        .as_bytes()
+                        .get(remove_end)
+                        .is_some_and(|b| *b == b' ' || *b == b'\t')
+                    {
                         remove_end += 1;
                     }
                 }
@@ -2562,10 +2797,15 @@ pub fn convert_field_injection_to_constructor(text: &str) -> Option<Vec<TextEdit
             text: "final ".to_owned(),
         });
         let qual_prefix = find_ann(&m.annotations, "Qualifier")
-            .and_then(|q| extract_string_attr(q, &["value"]))
-            .map(|q| format!("@Qualifier(\"{q}\") "))
+            .or_else(|| find_ann(&m.annotations, "Resource"))
+            .or_else(|| find_ann(&m.annotations, "Named"))
+            .and_then(|q| extract_string_attr(q, &["value", "name"]))
+            .map(|q| format!("@Qualifier({}) ", java_string_literal(&q)))
             .unwrap_or_default();
-        ctor_params.push(format!("{qual_prefix}{} {}", m.return_or_field_type, m.name));
+        ctor_params.push(format!(
+            "{qual_prefix}{} {}",
+            m.return_or_field_type, m.name
+        ));
         ctor_assigns.push(format!("        this.{} = {};", m.name, m.name));
     }
 
@@ -2581,8 +2821,33 @@ pub fn convert_field_injection_to_constructor(text: &str) -> Option<Vec<TextEdit
         text: ctor_text,
     });
 
+    if needs_qualifier_import
+        && !text.contains("import org.springframework.beans.factory.annotation.Qualifier;")
+        && !text.contains("import org.springframework.beans.factory.annotation.*;")
+    {
+        let import = "import org.springframework.beans.factory.annotation.Qualifier;";
+        let (insert_at, import_text) = if let Some(import_at) = text.find("import ") {
+            (import_at, format!("{import}\n"))
+        } else if let Some(package_at) = text.find("package ")
+            && let Some(relative_end) = text[package_at..].find(';')
+        {
+            (package_at + relative_end + 1, format!("\n\n{import}"))
+        } else {
+            (0, format!("{import}\n\n"))
+        };
+        edits.push(TextEdit {
+            range: idx.range_from_bytes(text, insert_at, insert_at),
+            text: import_text,
+        });
+    }
+
     // Sort edits cleanly and ensure non-overlapping
-    edits.sort_by(|a, b| a.range.start.cmp(&b.range.start).then(a.range.end.cmp(&b.range.end)));
+    edits.sort_by(|a, b| {
+        a.range
+            .start
+            .cmp(&b.range.start)
+            .then(a.range.end.cmp(&b.range.end))
+    });
     Some(edits)
 }
 
@@ -2621,11 +2886,20 @@ public class OrderService {
         assert_eq!(facts.beans[0].profiles, ["prod"]);
         assert_eq!(facts.injections.len(), 1);
         assert_eq!(facts.injections[0].target_type, "OrderRepository");
-        assert_eq!(facts.injections[0].qualifier.as_ref().unwrap().0, "primaryRepo");
+        assert_eq!(
+            facts.injections[0].qualifier.as_ref().unwrap().0,
+            "primaryRepo"
+        );
         assert_eq!(facts.value_sites.len(), 1);
-        assert_eq!(facts.value_sites[0].prop_key.as_deref(), Some("app.tax-rate"));
+        assert_eq!(
+            facts.value_sites[0].prop_key.as_deref(),
+            Some("app.tax-rate")
+        );
         assert_eq!(facts.scheduled_sites.len(), 1);
-        assert_eq!(facts.scheduled_sites[0].cron.as_deref(), Some("0 */5 * * * *"));
+        assert_eq!(
+            facts.scheduled_sites[0].cron.as_deref(),
+            Some("0 */5 * * * *")
+        );
         assert_eq!(facts.proxy_issues.len(), 1);
         assert_eq!(facts.proxy_issues[0].kind, ProxyIssueKind::PrivateMethod);
     }
@@ -2637,7 +2911,11 @@ public class OrderService {
         // Verify edits contain removing @Autowired, adding final, and inserting constructor
         assert!(edits.iter().any(|e| e.text.is_empty()));
         assert!(edits.iter().any(|e| e.text == "final "));
-        assert!(edits.iter().any(|e| e.text.contains("public UserService(UserRepo userRepo)")));
+        assert!(
+            edits
+                .iter()
+                .any(|e| e.text.contains("public UserService(UserRepo userRepo)"))
+        );
     }
 
     #[test]
@@ -2691,6 +2969,63 @@ public class OptionalBean {
 }
 "#;
         assert!(convert_field_injection_to_constructor(with_optional_autowired).is_none());
+
+        let with_other_blank_final = r#"
+@Service
+public class BlankFinalBean {
+    @Autowired
+    private Repo repo;
+    private final String name;
+}
+"#;
+        assert!(convert_field_injection_to_constructor(with_other_blank_final).is_none());
+    }
+
+    #[test]
+    fn constructor_refactor_preserves_bean_names_and_uses_caret_class() {
+        let named = r#"
+@Service
+public class NamedBean {
+    @Resource(name = "primaryRepo")
+    private Repo resourceRepo;
+    @Inject @Named("auditRepo")
+    private Repo namedRepo;
+}
+"#;
+        let edits = convert_field_injection_to_constructor(named).expect("named edits");
+        let constructor = edits
+            .iter()
+            .find(|e| e.text.contains("public NamedBean("))
+            .unwrap();
+        assert!(
+            constructor
+                .text
+                .contains("@Qualifier(\"primaryRepo\") Repo resourceRepo")
+        );
+        assert!(
+            constructor
+                .text
+                .contains("@Qualifier(\"auditRepo\") Repo namedRepo")
+        );
+        assert!(edits.iter().any(|edit| {
+            edit.text
+                .contains("import org.springframework.beans.factory.annotation.Qualifier;")
+        }));
+
+        let multiple = r#"
+class First { @Autowired Repo first; }
+class Second { @Autowired Repo second; }
+"#;
+        let idx = LineIndex::new(multiple);
+        let caret = idx.byte_to_pos(multiple, multiple.find("second;").unwrap());
+        let edits =
+            convert_field_injection_to_constructor_at(multiple, caret).expect("caret edits");
+        assert!(
+            edits
+                .iter()
+                .any(|e| e.text.contains("public Second(Repo second)"))
+        );
+        assert!(!edits.iter().any(|e| e.text.contains("public First(")));
     }
 
     #[test]
@@ -2708,6 +3043,10 @@ public class OptionalBean {
         assert_eq!(kt_facts.injections[0].target_type, "UserRepo");
 
         // Ensure non-ASCII identifiers also never panic
-        let _ = parse_jvm_source("/p/Unicode.java", "java", "\u{feff}class 订单服务 { int 数量 = 1; }");
+        let _ = parse_jvm_source(
+            "/p/Unicode.java",
+            "java",
+            "\u{feff}class 订单服务 { int 数量 = 1; }",
+        );
     }
 }

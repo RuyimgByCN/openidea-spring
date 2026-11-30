@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { applyHostTheme, bridge } from "./bridge";
 import { BeansTab } from "./components/BeansTab";
 import { ConfigTab } from "./components/ConfigTab";
@@ -6,7 +6,7 @@ import { DataSpelTab } from "./components/DataSpelTab";
 import { EndpointsTab } from "./components/EndpointsTab";
 import { RuntimeTab } from "./components/RuntimeTab";
 import { getStrings, isZhLocale } from "./i18n";
-import { DEMO_SNAPSHOT, type ProjectSnapshot, type TabId } from "./types";
+import { DEMO_SNAPSHOT, type InitPayload, type ProjectSnapshot, type TabId } from "./types";
 
 function parseTabId(raw: unknown): TabId | null {
   if (
@@ -21,14 +21,41 @@ function parseTabId(raw: unknown): TabId | null {
   return null;
 }
 
+const EMPTY_SNAPSHOT: ProjectSnapshot = {
+  projectRoot: "",
+  activeProfile: null,
+  discoveredProfiles: [],
+  locale: "en",
+  consoleHighlighting: false,
+  starters: {},
+  beans: [],
+  beanEdges: [],
+  cycles: [],
+  endpoints: [],
+  configFiles: [],
+  effectiveProperties: [],
+  configPropClasses: [],
+  entities: [],
+  repositories: [],
+  scheduledSites: [],
+  spelSites: [],
+  runtimeInstances: [],
+};
+
+type InitStatus = "loading" | "ready" | "error";
+
 export default function App() {
-  const [snapshot, setSnapshot] = useState<ProjectSnapshot>(DEMO_SNAPSHOT);
+  const [snapshot, setSnapshot] = useState<ProjectSnapshot>(
+    bridge.isHosted ? EMPTY_SNAPSHOT : DEMO_SNAPSHOT,
+  );
   const [locale, setLocale] = useState("en");
   const [activeTab, setActiveTab] = useState<TabId>("beans");
   const [focusedBeanId, setFocusedBeanId] = useState<string | null>(null);
   const [initialCron, setInitialCron] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [initStatus, setInitStatus] = useState<InitStatus>(bridge.isHosted ? "loading" : "ready");
+  const [initError, setInitError] = useState<string | null>(null);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -37,12 +64,39 @@ export default function App() {
     }, 2800);
   };
 
+  const applyInit = useCallback((init: InitPayload) => {
+    if (init.locale) setLocale(init.locale);
+    if (init.snapshot) setSnapshot(init.snapshot);
+    const pendingTab = parseTabId(init.pending?.tab);
+    if (pendingTab) setActiveTab(pendingTab);
+    const extra = init.pending?.extra;
+    if (typeof extra?.beanId === "string") setFocusedBeanId(extra.beanId);
+    if (typeof extra?.cron === "string") setInitialCron(extra.cron);
+    setInitError(null);
+    setInitStatus("ready");
+  }, []);
+
+  const loadInit = useCallback(async () => {
+    if (bridge.isHosted) {
+      setInitError(null);
+      setInitStatus("loading");
+    }
+    try {
+      applyInit(await bridge.requestInit());
+    } catch (err) {
+      setInitError(err instanceof Error ? err.message : String(err));
+      setInitStatus("error");
+    }
+  }, [applyInit]);
+
   useEffect(() => {
     applyHostTheme(window.openidea?.theme ?? null);
     window.openidea?.onThemeChange?.((theme) => applyHostTheme(theme));
 
     const off = bridge.onPush((msg) => {
-      if (msg.op === "snapshot" && msg.snapshot) {
+      if (msg.op === "init") {
+        applyInit(msg as unknown as InitPayload);
+      } else if (msg.op === "snapshot" && msg.snapshot) {
         const snap = msg.snapshot as ProjectSnapshot;
         setSnapshot(snap);
         if (snap.locale) setLocale(snap.locale);
@@ -60,18 +114,10 @@ export default function App() {
       }
     });
 
-    void bridge.requestInit().then((init) => {
-      if (init.locale) setLocale(init.locale);
-      if (init.snapshot) setSnapshot(init.snapshot);
-      const pendingTab = parseTabId(init.pending?.tab);
-      if (pendingTab) setActiveTab(pendingTab);
-      const extra = init.pending?.extra;
-      if (typeof extra?.beanId === "string") setFocusedBeanId(extra.beanId);
-      if (typeof extra?.cron === "string") setInitialCron(extra.cron);
-    });
+    void loadInit();
 
     return () => off();
-  }, []);
+  }, [applyInit, loadInit]);
 
   const t = getStrings(locale);
   const zh = isZhLocale(locale);
@@ -151,35 +197,53 @@ export default function App() {
       </nav>
 
       <main className="sp-main">
-        {activeTab === "beans" && (
-          <BeansTab
-            snapshot={snapshot}
-            t={t}
-            focusedBeanId={focusedBeanId}
-            onSelectBean={setFocusedBeanId}
-          />
+        {initStatus === "loading" && (
+          <div className="sp-empty" role="status">
+            {t.initializing}
+          </div>
         )}
-        {activeTab === "endpoints" && (
-          <EndpointsTab snapshot={snapshot} t={t} onToast={showToast} />
+        {initStatus === "error" && (
+          <div className="sp-empty" role="alert">
+            <p>{t.initFailed}</p>
+            {initError && <p className="sp-muted">{initError}</p>}
+            <button type="button" className="sp-btn primary" onClick={() => void loadInit()}>
+              {t.retry}
+            </button>
+          </div>
         )}
-        {activeTab === "config" && (
-          <ConfigTab snapshot={snapshot} t={t} onSnapshot={setSnapshot} onToast={showToast} />
-        )}
-        {activeTab === "data" && (
-          <DataSpelTab snapshot={snapshot} t={t} isZh={zh} initialCron={initialCron} />
-        )}
-        {activeTab === "runtime" && (
-          <RuntimeTab
-            snapshot={snapshot}
-            t={t}
-            onRuntimeUpdate={(instances) =>
-              setSnapshot((prev) => ({ ...prev, runtimeInstances: instances }))
-            }
-            onConsoleToggle={(enabled) =>
-              setSnapshot((prev) => ({ ...prev, consoleHighlighting: enabled }))
-            }
-            onToast={showToast}
-          />
+        {initStatus === "ready" && (
+          <>
+            {activeTab === "beans" && (
+              <BeansTab
+                snapshot={snapshot}
+                t={t}
+                focusedBeanId={focusedBeanId}
+                onSelectBean={setFocusedBeanId}
+              />
+            )}
+            {activeTab === "endpoints" && (
+              <EndpointsTab snapshot={snapshot} t={t} onToast={showToast} />
+            )}
+            {activeTab === "config" && (
+              <ConfigTab snapshot={snapshot} t={t} onSnapshot={setSnapshot} onToast={showToast} />
+            )}
+            {activeTab === "data" && (
+              <DataSpelTab snapshot={snapshot} t={t} isZh={zh} initialCron={initialCron} />
+            )}
+            {activeTab === "runtime" && (
+              <RuntimeTab
+                snapshot={snapshot}
+                t={t}
+                onRuntimeUpdate={(instances) =>
+                  setSnapshot((prev) => ({ ...prev, runtimeInstances: instances }))
+                }
+                onConsoleToggle={(enabled) =>
+                  setSnapshot((prev) => ({ ...prev, consoleHighlighting: enabled }))
+                }
+                onToast={showToast}
+              />
+            )}
+          </>
         )}
       </main>
 

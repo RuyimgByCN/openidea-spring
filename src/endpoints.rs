@@ -24,7 +24,10 @@ pub struct UnifiedEndpointItem {
     pub line: u32,
 }
 
-pub fn resolve_base_url(model: &SpringProjectModel, active_profile: Option<&str>) -> (String, String) {
+pub fn resolve_base_url(
+    model: &SpringProjectModel,
+    active_profile: Option<&str>,
+) -> (String, String) {
     let config_files = model.all_config_files();
     let eff = resolve_effective_properties(&config_files, active_profile);
     let port = eff
@@ -38,7 +41,9 @@ pub fn resolve_base_url(model: &SpringProjectModel, active_profile: Option<&str>
         .find(|p| {
             matches!(
                 p.relaxed_key.as_str(),
-                "server.servlet.contextpath" | "spring.webflux.basepath" | "spring.mvc.servlet.path"
+                "server.servlet.contextpath"
+                    | "spring.webflux.basepath"
+                    | "spring.mvc.servlet.path"
             )
         })
         .map(|p| p.value.trim().to_owned())
@@ -97,17 +102,22 @@ pub fn unified_endpoints_for_panel(
 ) -> Vec<UnifiedEndpointItem> {
     let (base_host, ctx_path) = resolve_base_url(model, active_profile);
     let all = model.all_endpoints();
-    let mut counts: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
+    let mut counts: std::collections::HashMap<(&str, &str), usize> =
+        std::collections::HashMap::new();
     for ep in &all {
         if ep.kind == EndpointKind::FeignClient {
             continue;
         }
         for m in &ep.methods {
-            *counts.entry((m.clone(), ep.full_path.clone())).or_insert(0) += 1;
+            *counts
+                .entry((m.as_str(), ep.full_path.as_str()))
+                .or_insert(0) += 1;
         }
     }
+    let runtime_path_set: std::collections::HashSet<&str> =
+        runtime_paths.iter().map(String::as_str).collect();
 
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(all.len());
     for (idx, ep) in all.iter().enumerate() {
         let full_with_ctx = if ep.kind == EndpointKind::FeignClient {
             ep.full_path.clone()
@@ -121,13 +131,15 @@ pub fn unified_endpoints_for_panel(
             format!("{base_host}{full_with_ctx}")
         };
         let dup = ep.kind != EndpointKind::FeignClient
-            && ep
-                .methods
-                .iter()
-                .any(|m| counts.get(&(m.clone(), ep.full_path.clone())).copied().unwrap_or(0) > 1);
-        let runtime_matched = runtime_paths
-            .iter()
-            .any(|rp| rp == &ep.full_path || rp == &full_with_ctx);
+            && ep.methods.iter().any(|m| {
+                counts
+                    .get(&(m.as_str(), ep.full_path.as_str()))
+                    .copied()
+                    .unwrap_or(0)
+                    > 1
+            });
+        let runtime_matched = runtime_path_set.contains(ep.full_path.as_str())
+            || runtime_path_set.contains(full_with_ctx.as_str());
 
         out.push(UnifiedEndpointItem {
             id: format!("ep:{idx}:{}:{}", ep.file, ep.line),
@@ -148,7 +160,11 @@ pub fn unified_endpoints_for_panel(
             line: ep.line,
         });
     }
-    out.sort_by(|a, b| a.full_path.cmp(&b.full_path).then_with(|| a.line.cmp(&b.line)));
+    out.sort_by(|a, b| {
+        a.full_path
+            .cmp(&b.full_path)
+            .then_with(|| a.line.cmp(&b.line))
+    });
     out
 }
 

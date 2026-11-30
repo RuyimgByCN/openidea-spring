@@ -52,7 +52,9 @@ pub fn compute_diagnostics(
         if any_spring_beans && let Some(bidx) = &bean_idx {
             let (status, targets) = bidx.resolve(inj);
             match status {
-                WiringStatus::Missing if project_has_multiple_files && !is_framework_type(&inj.target_type) => {
+                WiringStatus::Missing
+                    if project_has_multiple_files && !is_framework_type(&inj.target_type) =>
+                {
                     let mut d = Diagnostic::new(
                         inj.type_range,
                         Severity::Warning,
@@ -82,7 +84,9 @@ pub fn compute_diagnostics(
                     d.related = targets
                         .iter()
                         .map(|t| RelatedInformation {
-                            location: crate::model::SpringProjectModel::to_location(&t.file, t.range),
+                            location: crate::model::SpringProjectModel::to_location(
+                                &t.file, t.range,
+                            ),
                             message: format!("Candidate bean `{}`", t.bean_name),
                         })
                         .collect();
@@ -120,7 +124,11 @@ pub fn compute_diagnostics(
             let mut d = Diagnostic::new(
                 b.name_range,
                 Severity::Warning,
-                format!("Circular Spring bean dependency detected: {} -> {}", readable.join(" -> "), readable[0]),
+                format!(
+                    "Circular Spring bean dependency detected: {} -> {}",
+                    readable.join(" -> "),
+                    readable[0]
+                ),
             )
             .code("SPRING_CIRCULAR_DEPENDENCY");
             d.source = Some("spring".into());
@@ -166,12 +174,18 @@ pub fn compute_diagnostics(
     }
 
     // 2. Web inspections
-    let mut route_counts: HashMap<(String, String), usize> = HashMap::new();
-    if facts.endpoints.iter().any(|e| e.kind != EndpointKind::FeignClient) {
+    let mut route_counts: HashMap<(&str, &str), usize> = HashMap::new();
+    if facts
+        .endpoints
+        .iter()
+        .any(|e| e.kind != EndpointKind::FeignClient)
+    {
         for ep in model.all_endpoints() {
             if ep.kind != EndpointKind::FeignClient {
                 for m in &ep.methods {
-                    *route_counts.entry((m.clone(), ep.full_path.clone())).or_insert(0) += 1;
+                    *route_counts
+                        .entry((m.as_str(), ep.full_path.as_str()))
+                        .or_insert(0) += 1;
                 }
             }
         }
@@ -182,7 +196,12 @@ pub fn compute_diagnostics(
             continue;
         }
         for m in &ep.methods {
-            if route_counts.get(&(m.clone(), ep.full_path.clone())).copied().unwrap_or(0) > 1 {
+            if route_counts
+                .get(&(m.as_str(), ep.full_path.as_str()))
+                .copied()
+                .unwrap_or(0)
+                > 1
+            {
                 let mut d = Diagnostic::new(
                     ep.range,
                     Severity::Warning,
@@ -285,7 +304,10 @@ pub fn compute_diagnostics(
                 let mut d = Diagnostic::new(
                     entry.key_range,
                     Severity::Hint,
-                    format!("Unknown Spring Boot configuration property `{}`.{sug}", entry.key),
+                    format!(
+                        "Unknown Spring Boot configuration property `{}`.{sug}",
+                        entry.key
+                    ),
                 )
                 .code("SPRING_UNKNOWN_PROPERTY");
                 d.source = Some("spring".into());
@@ -317,16 +339,23 @@ pub fn compute_diagnostics(
         for m in &repo.methods {
             let errs = validate_repository_method(repo, m, &entities);
             for err in errs {
-                let mut d = Diagnostic::new(m.name_range, Severity::Warning, err)
-                    .code("SPRING_DATA_QUERY");
+                let mut d =
+                    Diagnostic::new(m.name_range, Severity::Warning, err).code("SPRING_DATA_QUERY");
                 d.source = Some("spring".into());
                 diags.push(d);
             }
-            if m.query.is_none() && parse_derived_query(&m.name).is_none() && m.name.starts_with("find") && !m.name.contains("By") {
+            if m.query.is_none()
+                && parse_derived_query(&m.name).is_none()
+                && m.name.starts_with("find")
+                && !m.name.contains("By")
+            {
                 let mut d = Diagnostic::new(
                     m.name_range,
                     Severity::Info,
-                    format!("Derived method `{}` is missing `By` predicate clause.", m.name),
+                    format!(
+                        "Derived method `{}` is missing `By` predicate clause.",
+                        m.name
+                    ),
                 )
                 .code("SPRING_DATA_DERIVED_SYNTAX");
                 d.source = Some("spring".into());
@@ -344,8 +373,8 @@ pub fn compute_diagnostics(
             if !res.valid
                 && let Some(err) = res.error
             {
-                let mut d = Diagnostic::new(crange, Severity::Error, err)
-                    .code("SPRING_INVALID_CRON");
+                let mut d =
+                    Diagnostic::new(crange, Severity::Error, err).code("SPRING_INVALID_CRON");
                 d.source = Some("spring".into());
                 diags.push(d);
             }
@@ -357,8 +386,7 @@ pub fn compute_diagnostics(
         if !res.valid
             && let Some(err) = res.error
         {
-            let mut d = Diagnostic::new(sp.range, Severity::Error, err)
-                .code("SPRING_INVALID_SPEL");
+            let mut d = Diagnostic::new(sp.range, Severity::Error, err).code("SPRING_INVALID_SPEL");
             d.source = Some("spring".into());
             diags.push(d);
         }

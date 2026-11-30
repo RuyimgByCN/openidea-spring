@@ -1,14 +1,14 @@
 use crate::boot_metadata::MetadataIndex;
 use crate::data_jpa::derived_method_completions;
-use crate::index::{ProjectCache, resolve_injection};
+use crate::index::{BeanLookupIndex, ProjectCache};
 use crate::model::{EndpointKind, EventKind, SpringProjectModel, WiringStatus};
 use crate::parser_config::{config_entry_at, properties_to_yaml, yaml_to_properties};
-use crate::parser_java::convert_field_injection_to_constructor;
+use crate::parser_java::convert_field_injection_to_constructor_at;
 use crate::text_util::{LineIndex, normalize_relaxed_key, position_contains, word_at};
 use openidea_plugin::providers::{
     CodeAction, CompletionItem, CompletionKind, Document, LineMarker,
 };
-use openidea_plugin::{Error, Location, PickItem, Position, Range, TextEdit, host};
+use openidea_plugin::{ContentTab, Error, Location, PickItem, Position, Range, TextEdit, host};
 use std::collections::BTreeSet;
 
 pub fn completion(
@@ -19,12 +19,11 @@ pub fn completion(
     active_profile: Option<&str>,
 ) -> Vec<CompletionItem> {
     let model = cache.model_for_doc(&doc.path, &doc.language, &doc.text, active_profile);
-    let cp_classes = model.all_config_prop_classes();
-    let meta_idx = MetadataIndex::build(&model.custom_metadata, &cp_classes);
     let line_idx = LineIndex::new(&doc.text);
 
     // 1. YAML / Properties completion
     if matches!(doc.language.as_str(), "yaml" | "yml" | "properties") {
+        let meta_idx = metadata_index(model);
         let ls = line_idx.line_start_byte(at.line);
         let cursor_byte = line_idx.pos_to_byte(&doc.text, at);
         let before_cursor = &doc.text[ls..cursor_byte.min(doc.text.len())];
@@ -45,7 +44,11 @@ pub fn completion(
             if let Some(meta) = meta_idx.get(&full_key) {
                 let mut items = Vec::new();
                 for val in &meta.allowed_values {
-                    if right_trimmed.is_empty() || val.to_ascii_lowercase().starts_with(&right_trimmed.to_ascii_lowercase()) {
+                    if right_trimmed.is_empty()
+                        || val
+                            .to_ascii_lowercase()
+                            .starts_with(&right_trimmed.to_ascii_lowercase())
+                    {
                         items.push(CompletionItem {
                             detail: Some(meta.name.clone()),
                             documentation: Some(meta.description.clone()),
@@ -53,7 +56,9 @@ pub fn completion(
                         });
                     }
                 }
-                if (meta.type_name.ends_with("Boolean") || meta.type_name == "boolean") && items.is_empty() {
+                if (meta.type_name.ends_with("Boolean") || meta.type_name == "boolean")
+                    && items.is_empty()
+                {
                     for b in ["true", "false"] {
                         items.push(CompletionItem::new(b, CompletionKind::Value));
                     }
@@ -88,7 +93,11 @@ pub fn completion(
                     insert_text: insert,
                     snippet: false,
                     replace,
-                    sort_text: Some(if m.deprecated { format!("z_{}", m.name) } else { format!("a_{}", m.name) }),
+                    sort_text: Some(if m.deprecated {
+                        format!("z_{}", m.name)
+                    } else {
+                        format!("a_{}", m.name)
+                    }),
                     filter_text: Some(m.name.clone()),
                     documentation: Some(format!(
                         "{}{}",
@@ -113,16 +122,14 @@ pub fn completion(
     if before.contains("@Value") && before.contains("${") {
         if let Some(pos) = before.rfind("${") {
             let prefix = &before[pos + 2..];
+            let meta_idx = metadata_index(model);
             return complete_config_keys(model, &meta_idx, prefix, active_profile);
         }
     }
 
     // Inside `@Qualifier("...")`
     if before.contains("@Qualifier(") {
-        let prefix = before
-            .rsplit('"')
-            .next()
-            .unwrap_or("");
+        let prefix = before.rsplit('"').next().unwrap_or("");
         let mut names = BTreeSet::new();
         for b in model.all_beans() {
             names.insert((b.name.clone(), b.class_name.clone()));
@@ -132,7 +139,11 @@ pub fn completion(
         }
         return names
             .into_iter()
-            .filter(|(n, _)| prefix.is_empty() || n.to_ascii_lowercase().contains(&prefix.to_ascii_lowercase()))
+            .filter(|(n, _)| {
+                prefix.is_empty()
+                    || n.to_ascii_lowercase()
+                        .contains(&prefix.to_ascii_lowercase())
+            })
             .take(50)
             .map(|(n, cls)| CompletionItem {
                 detail: Some(format!("Bean ({cls})")),
@@ -202,11 +213,25 @@ pub fn completion(
                     }
                 }
                 let trimmed = before.trim();
-                if trimmed.is_empty() || trimmed.starts_with("find") || trimmed.starts_with("count") || trimmed.starts_with("exists") || trimmed.starts_with("delete") {
-                    if let Some(entity) = model.all_entities().into_iter().find(|e| e.name == repo.entity_type) {
+                if trimmed.is_empty()
+                    || trimmed.starts_with("find")
+                    || trimmed.starts_with("count")
+                    || trimmed.starts_with("exists")
+                    || trimmed.starts_with("delete")
+                {
+                    if let Some(entity) = model
+                        .all_entities()
+                        .into_iter()
+                        .find(|e| e.name == repo.entity_type)
+                    {
                         return derived_method_completions(entity)
                             .into_iter()
-                            .filter(|(label, _)| trimmed.is_empty() || label.to_ascii_lowercase().starts_with(&trimmed.to_ascii_lowercase()))
+                            .filter(|(label, _)| {
+                                trimmed.is_empty()
+                                    || label
+                                        .to_ascii_lowercase()
+                                        .starts_with(&trimmed.to_ascii_lowercase())
+                            })
                             .take(40)
                             .map(|(label, sig)| CompletionItem {
                                 label,
@@ -230,6 +255,11 @@ pub fn completion(
     Vec::new()
 }
 
+fn metadata_index(model: &SpringProjectModel) -> MetadataIndex {
+    let cp_classes = model.all_config_prop_classes();
+    MetadataIndex::build(&model.custom_metadata, &cp_classes)
+}
+
 fn complete_config_keys(
     model: &SpringProjectModel,
     meta_idx: &MetadataIndex,
@@ -238,9 +268,15 @@ fn complete_config_keys(
 ) -> Vec<CompletionItem> {
     let mut items = Vec::new();
     let mut seen = BTreeSet::new();
-    let eff = crate::parser_config::resolve_effective_properties(&model.all_config_files(), active_profile);
+    let eff = crate::parser_config::resolve_effective_properties(
+        &model.all_config_files(),
+        active_profile,
+    );
     for p in eff {
-        if (prefix.is_empty() || p.key.to_ascii_lowercase().contains(&prefix.to_ascii_lowercase()))
+        if (prefix.is_empty()
+            || p.key
+                .to_ascii_lowercase()
+                .contains(&prefix.to_ascii_lowercase()))
             && seen.insert(p.key.clone())
         {
             items.push(CompletionItem {
@@ -346,12 +382,18 @@ pub fn definition(
     let mut out = Vec::new();
 
     // 1. Injection site -> resolved Bean definition(s)
+    let mut bean_idx = None;
     for inj in &facts.injections {
         if position_contains(inj.range, at)
             || position_contains(inj.type_range, at)
-            || inj.qualifier.as_ref().is_some_and(|(_, qr)| position_contains(*qr, at))
+            || inj
+                .qualifier
+                .as_ref()
+                .is_some_and(|(_, qr)| position_contains(*qr, at))
         {
-            let (_, targets) = resolve_injection(model, inj, active_profile);
+            let (_, targets) = bean_idx
+                .get_or_insert_with(|| BeanLookupIndex::build(model, active_profile))
+                .resolve(inj);
             for t in targets {
                 out.push(SpringProjectModel::to_location(&t.file, t.range));
             }
@@ -466,7 +508,12 @@ pub fn line_markers(
             markers.push(LineMarker {
                 line: ep.line,
                 icon: Some("icons/marker_endpoint.svg".into()),
-                tooltip: format!("{} · {} {}", ep.kind.framework_label(), ep.methods.join(","), ep.full_path),
+                tooltip: format!(
+                    "{} · {} {}",
+                    ep.kind.framework_label(),
+                    ep.methods.join(","),
+                    ep.full_path
+                ),
                 target: None,
             });
         }
@@ -479,7 +526,11 @@ pub fn line_markers(
                 .as_deref()
                 .map(|c| {
                     let ex = crate::spel_cron::parse_and_explain_cron(c);
-                    if ex.valid { ex.summary_en } else { c.to_owned() }
+                    if ex.valid {
+                        ex.summary_en
+                    } else {
+                        c.to_owned()
+                    }
                 })
                 .unwrap_or_else(|| "Scheduled Spring task".into());
             markers.push(LineMarker {
@@ -491,11 +542,13 @@ pub fn line_markers(
         }
     }
 
+    let entities = (!facts.repositories.is_empty()).then(|| model.all_entities());
     for repo in &facts.repositories {
         if marked_lines.insert(repo.line) {
-            let entity_loc = model
-                .all_entities()
-                .into_iter()
+            let entity_loc = entities
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
                 .find(|e| e.name == repo.entity_type)
                 .map(|e| SpringProjectModel::to_location(&e.file, e.range));
             markers.push(LineMarker {
@@ -528,7 +581,7 @@ pub fn code_actions(
             .injections
             .iter()
             .any(|i| i.kind == crate::model::InjectionKind::Field)
-        && let Some(edits) = convert_field_injection_to_constructor(&doc.text)
+        && let Some(edits) = convert_field_injection_to_constructor_at(&doc.text, selection.start)
     {
         actions.push(CodeAction {
             title: "Spring: Convert @Autowired field injection to constructor injection".into(),
@@ -540,12 +593,22 @@ pub fn code_actions(
     }
 
     // 2. Ambiguous Bean injection -> interactive @Qualifier picker
-    for inj in &facts.injections {
-        if inj.line == selection.start.line {
-            let (status, targets) = resolve_injection(model, inj, active_profile);
+    let selected_injections: Vec<_> = facts
+        .injections
+        .iter()
+        .filter(|inj| inj.line == selection.start.line)
+        .collect();
+    if !selected_injections.is_empty() {
+        let bean_idx = BeanLookupIndex::build(model, active_profile);
+        for inj in selected_injections {
+            let (status, targets) = bean_idx.resolve(inj);
             if status == WiringStatus::Ambiguous && targets.len() > 1 {
                 actions.push(CodeAction {
-                    title: format!("Spring: Add @Qualifier for `{}` ({} candidates)…", inj.field_or_param_name, targets.len()),
+                    title: format!(
+                        "Spring: Add @Qualifier for `{}` ({} candidates)…",
+                        inj.field_or_param_name,
+                        targets.len()
+                    ),
                     kind: Some("quickfix".into()),
                     preferred: true,
                     edits: Vec::new(),
@@ -562,7 +625,10 @@ pub fn code_actions(
             && let Some(mod_range) = issue.modifier_range
         {
             actions.push(CodeAction {
-                title: format!("Spring: Change `{}` visibility from `private` to `public`", issue.method_name),
+                title: format!(
+                    "Spring: Change `{}` visibility from `private` to `public`",
+                    issue.method_name
+                ),
                 kind: Some("quickfix".into()),
                 preferred: true,
                 edits: vec![(
@@ -588,7 +654,10 @@ pub fn code_actions(
                 && doc.language == "properties"
             {
                 actions.push(CodeAction {
-                    title: format!("Spring Boot: Replace deprecated `{}` with `{repl}`", entry.key),
+                    title: format!(
+                        "Spring Boot: Replace deprecated `{}` with `{repl}`",
+                        entry.key
+                    ),
                     kind: Some("quickfix".into()),
                     preferred: true,
                     edits: vec![(
@@ -621,40 +690,25 @@ pub fn code_actions(
             }
         }
 
-        // Convert YAML <-> Properties only when structure-preserving conversion succeeds cleanly.
-        let line_idx = LineIndex::new(&doc.text);
-        let full_range = line_idx.range_from_bytes(&doc.text, 0, doc.text.len());
+        // Offer conversion only when it succeeds; resolve opens a new editable preview instead
+        // of replacing a .yml file with Properties syntax (or vice versa).
         if doc.language == "yaml" || doc.path.ends_with(".yml") || doc.path.ends_with(".yaml") {
-            if let Ok(converted) = yaml_to_properties(&doc.text) {
+            if yaml_to_properties(&doc.text).is_ok() {
                 actions.push(CodeAction {
                     title: "Spring Boot: Convert YAML to .properties format".into(),
                     kind: Some("refactor".into()),
                     preferred: false,
-                    edits: vec![(
-                        doc.path.clone(),
-                        vec![TextEdit {
-                            range: full_range,
-                            text: converted,
-                        }],
-                    )],
-                    data: None,
+                    edits: Vec::new(),
+                    data: Some("convert-config:properties".into()),
                 });
             }
-        } else if doc.language == "properties"
-            && let Ok(converted) = properties_to_yaml(&doc.text)
-        {
+        } else if doc.language == "properties" && properties_to_yaml(&doc.text).is_ok() {
             actions.push(CodeAction {
                 title: "Spring Boot: Convert .properties to YAML format".into(),
                 kind: Some("refactor".into()),
                 preferred: false,
-                edits: vec![(
-                    doc.path.clone(),
-                    vec![TextEdit {
-                        range: full_range,
-                        text: converted,
-                    }],
-                )],
-                data: None,
+                edits: Vec::new(),
+                data: Some("convert-config:yaml".into()),
             });
         }
     }
@@ -671,6 +725,41 @@ pub fn resolve_code_action(
     let Some(data) = action.data.as_deref() else {
         return Ok(action);
     };
+    if let Some(target) = data.strip_prefix("convert-config:") {
+        let (converted, target_ext, target_lang) = match target {
+            "properties" => (
+                yaml_to_properties(&doc.text).map_err(Error::Invalid)?,
+                "properties",
+                "properties",
+            ),
+            "yaml" => (
+                properties_to_yaml(&doc.text).map_err(Error::Invalid)?,
+                "yml",
+                "yaml",
+            ),
+            _ => return Err(Error::Invalid("Unknown config conversion target".into())),
+        };
+        let base_name = doc
+            .path
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("application")
+            .split('.')
+            .next()
+            .unwrap_or("application");
+        let file_name = format!("{base_name}.converted.{target_ext}");
+        host::open_content_tab(&ContentTab {
+            key: format!("spring-convert:{file_name}"),
+            title: file_name.clone(),
+            file_name: Some(file_name),
+            language: Some(target_lang.into()),
+            content: converted,
+            read_only: false,
+            actions: Vec::new(),
+        })?;
+        action.edits.clear();
+        return Ok(action);
+    }
     if let Some(line_str) = data.strip_prefix("pick-qualifier:")
         && let Ok(target_line) = line_str.parse::<u32>()
     {
@@ -681,7 +770,8 @@ pub fn resolve_code_action(
         let Some(inj) = facts.injections.iter().find(|i| i.line == target_line) else {
             return Err(Error::Cancelled);
         };
-        let (_, targets) = resolve_injection(model, inj, active_profile);
+        let bean_idx = BeanLookupIndex::build(model, active_profile);
+        let (_, targets) = bean_idx.resolve(inj);
         if targets.is_empty() {
             return Err(Error::Cancelled);
         }

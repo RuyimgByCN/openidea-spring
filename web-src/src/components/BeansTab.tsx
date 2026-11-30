@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useDeferredValue, useMemo, useState } from "react";
 import { bridge, layoutBeanGraph } from "../bridge";
 import type { Strings } from "../i18n";
 import type { BeanItem, ProjectSnapshot } from "../types";
@@ -21,6 +21,7 @@ function stereotypeColor(stereotype: string): string {
 
 export function BeansTab({ snapshot, t, focusedBeanId, onSelectBean }: Props) {
   const [query, setQuery] = useState("");
+  const deferredQuery = useDeferredValue(query);
   const [stereotypeFilter, setStereotypeFilter] = useState("ALL");
   const [mode, setMode] = useState<"split" | "graph" | "table">("split");
   const [zoom, setZoom] = useState(1);
@@ -34,18 +35,26 @@ export function BeansTab({ snapshot, t, focusedBeanId, onSelectBean }: Props) {
   }, [snapshot.beans]);
 
   const filteredBeans = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = deferredQuery.trim().toLowerCase();
     return snapshot.beans.filter((b) => {
       if (stereotypeFilter !== "ALL" && b.stereotypeLabel !== stereotypeFilter) return false;
       if (!q) return true;
       const hay = `${b.name} ${b.className} ${b.classFqn} ${b.stereotypeLabel}`.toLowerCase();
       return hay.includes(q);
     });
-  }, [snapshot.beans, query, stereotypeFilter]);
+  }, [snapshot.beans, deferredQuery, stereotypeFilter]);
+
+  const beanById = useMemo(
+    () => new Map(snapshot.beans.map((bean) => [bean.id, bean])),
+    [snapshot.beans],
+  );
 
   const layout = useMemo(
-    () => layoutBeanGraph(filteredBeans, snapshot.beanEdges, snapshot.cycles),
-    [filteredBeans, snapshot.beanEdges, snapshot.cycles],
+    () =>
+      mode === "table"
+        ? { nodes: [], edges: [], width: 400, height: 240 }
+        : layoutBeanGraph(filteredBeans, snapshot.beanEdges, snapshot.cycles),
+    [mode, filteredBeans, snapshot.beanEdges, snapshot.cycles],
   );
 
   const nodePosById = useMemo(() => {
@@ -56,9 +65,9 @@ export function BeansTab({ snapshot, t, focusedBeanId, onSelectBean }: Props) {
 
   const selectedBean: BeanItem | undefined = useMemo(
     () =>
-      snapshot.beans.find((b) => b.id === focusedBeanId) ??
+      (focusedBeanId ? beanById.get(focusedBeanId) : undefined) ??
       filteredBeans[0],
-    [snapshot.beans, filteredBeans, focusedBeanId],
+    [beanById, filteredBeans, focusedBeanId],
   );
 
   const incomingForSelected = useMemo(() => {
@@ -67,9 +76,9 @@ export function BeansTab({ snapshot, t, focusedBeanId, onSelectBean }: Props) {
       .filter((e) => e.toId === selectedBean.id)
       .map((e) => ({
         edge: e,
-        from: snapshot.beans.find((b) => b.id === e.fromId),
+        from: beanById.get(e.fromId),
       }));
-  }, [selectedBean, snapshot.beanEdges, snapshot.beans]);
+  }, [selectedBean, snapshot.beanEdges, beanById]);
 
   const openLocation = (file: string, line: number) => {
     void bridge.rpc("editor.open", { path: file, line, character: 0 }).catch(() => {});
@@ -84,7 +93,7 @@ export function BeansTab({ snapshot, t, focusedBeanId, onSelectBean }: Props) {
             <span key={idx} className="sp-mono">
               {idx > 0 ? " | " : ""}
               {c
-                .map((id) => snapshot.beans.find((b) => b.id === id)?.className ?? id)
+                .map((id) => beanById.get(id)?.className ?? id)
                 .join(" → ")}
             </span>
           ))}

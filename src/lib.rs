@@ -31,7 +31,9 @@ use crate::model::{EndpointDef, SpringProjectModel};
 use crate::parser_config::{
     properties_to_yaml, render_effective_for_diff, resolve_effective_properties, yaml_to_properties,
 };
-use crate::parser_java::convert_field_injection_to_constructor;
+use crate::parser_java::{
+    convert_field_injection_to_constructor, convert_field_injection_to_constructor_at,
+};
 use crate::runtime::{
     RuntimeAppInstance, extract_runtime_mapping_paths, parse_actuator_urls, parse_port_range,
     probe_runtime_instances, render_service_details, render_services_view,
@@ -39,7 +41,7 @@ use crate::runtime::{
 };
 use crate::search::search_category;
 use crate::spel_cron::{parse_and_explain_cron, validate_spel};
-use crate::text_util::{LineIndex, position_contains, quoted_string_at};
+use crate::text_util::{LineIndex, path_within_root, position_contains, quoted_string_at};
 
 use openidea_plugin::details::{Details, Tab};
 use openidea_plugin::diagnostics::{Diagnostic, DiagnosticsProvider, Document as DiagnosticsDoc};
@@ -51,7 +53,9 @@ use openidea_plugin::inlay_hints::{InlayHint, InlayHints};
 use openidea_plugin::language_features::{
     Document as LangDoc, DocumentLink, GutterAction, Injection, Injections, LanguageFeatures,
 };
-use openidea_plugin::providers::{CodeAction, CompletionItem, Document as ProviderDoc, LineMarker, Providers};
+use openidea_plugin::providers::{
+    CodeAction, CompletionItem, Document as ProviderDoc, LineMarker, Providers,
+};
 use openidea_plugin::search::{SearchPage, SearchProvider};
 use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
 use openidea_plugin::{
@@ -143,7 +147,10 @@ impl SpringPlugin {
     fn persist_console_override(&self) {
         match self.console_highlight_override {
             Some(v) => {
-                let _ = host::storage::set(STORAGE_CONSOLE_HIGHLIGHT_KEY, if v { "true" } else { "false" });
+                let _ = host::storage::set(
+                    STORAGE_CONSOLE_HIGHLIGHT_KEY,
+                    if v { "true" } else { "false" },
+                );
             }
             None => {
                 let _ = host::storage::delete(STORAGE_CONSOLE_HIGHLIGHT_KEY);
@@ -197,17 +204,17 @@ impl SpringPlugin {
         host::setting_string("defaultProfile").filter(|s| !s.trim().is_empty())
     }
 
-    fn ensure_project_scanned(&mut self, project: &Project, force: bool, show_task: bool) -> String {
+    fn ensure_project_scanned(
+        &mut self,
+        project: &Project,
+        force: bool,
+        show_task: bool,
+    ) -> String {
         let root = project
             .root()
             .unwrap_or_else(|_| self.last_project_root.clone().unwrap_or_default());
         self.last_project_root = Some(root.clone());
-        let needs_scan = force
-            || self
-                .cache
-                .projects
-                .get(&root)
-                .is_none_or(|m| !m.scanned);
+        let needs_scan = force || self.cache.projects.get(&root).is_none_or(|m| !m.scanned);
         if needs_scan {
             let prof = self.active_profile_for_root(Some(&root));
             scan_project(&mut self.cache, project, prof.as_deref(), show_task, force);
@@ -215,7 +222,12 @@ impl SpringPlugin {
         root
     }
 
-    fn ensure_active_scanned(&mut self, ctx: Option<&Invocation<'_>>, force: bool, show_task: bool) -> Option<String> {
+    fn ensure_active_scanned(
+        &mut self,
+        ctx: Option<&Invocation<'_>>,
+        force: bool,
+        show_task: bool,
+    ) -> Option<String> {
         if let Some(project) = self.resolve_project(ctx) {
             Some(self.ensure_project_scanned(&project, force, show_task))
         } else {
@@ -239,16 +251,28 @@ impl SpringPlugin {
 
         let mut entries = vec![
             StatusMenuEntry::action(
-                if zh { "打开 Spring 工具面板" } else { "Open Spring Panel" },
+                if zh {
+                    "打开 Spring 工具面板"
+                } else {
+                    "Open Spring Panel"
+                },
                 "open",
             ),
             StatusMenuEntry::action(
-                if zh { "切换激活 Profile..." } else { "Switch Active Profile..." },
+                if zh {
+                    "切换激活 Profile..."
+                } else {
+                    "Switch Active Profile..."
+                },
                 "switch-profile",
             )
             .with_description(label),
             StatusMenuEntry::action(
-                if zh { "对比两个 Profile (Diff)..." } else { "Compare Profiles (Diff)..." },
+                if zh {
+                    "对比两个 Profile (Diff)..."
+                } else {
+                    "Compare Profiles (Diff)..."
+                },
                 "compare-profiles",
             ),
             StatusMenuEntry::Separator,
@@ -260,36 +284,53 @@ impl SpringPlugin {
             let profiles = model.all_profiles();
             if !profiles.is_empty() {
                 entries.push(StatusMenuEntry::Header(
-                    if zh { "快速切换 Profile" } else { "Quick Profiles" }.into(),
+                    if zh {
+                        "快速切换 Profile"
+                    } else {
+                        "Quick Profiles"
+                    }
+                    .into(),
                 ));
-                entries.push(
-                    StatusMenuEntry::action("default", "switch-profile")
-                        .with_argument(""),
-                );
+                entries
+                    .push(StatusMenuEntry::action("default", "switch-profile").with_argument(""));
                 for p in profiles.into_iter().take(12) {
-                    entries.push(
-                        StatusMenuEntry::action(&p, "switch-profile")
-                            .with_argument(&p),
-                    );
+                    entries.push(StatusMenuEntry::action(&p, "switch-profile").with_argument(&p));
                 }
                 entries.push(StatusMenuEntry::Separator);
             }
         }
 
         entries.push(StatusMenuEntry::Header(
-            if zh { "运行时与工具" } else { "Runtime & Tools" }.into(),
+            if zh {
+                "运行时与工具"
+            } else {
+                "Runtime & Tools"
+            }
+            .into(),
         ));
         entries.push(StatusMenuEntry::action(
-            if zh { "同步数据源到 Database" } else { "Sync Datasource to Database" },
+            if zh {
+                "同步数据源到 Database"
+            } else {
+                "Sync Datasource to Database"
+            },
             "sync-datasource",
         ));
         entries.push(StatusMenuEntry::action(
-            if zh { "刷新运行时实例 (Agent / Actuator)" } else { "Refresh Runtime Instances" },
+            if zh {
+                "刷新运行时实例 (Agent / Actuator)"
+            } else {
+                "Refresh Runtime Instances"
+            },
             "refresh-runtime",
         ));
         entries.push(StatusMenuEntry::action(
             if self.is_console_highlighting_enabled() {
-                if zh { "关闭启动控制台高亮" } else { "Disable Console Highlighting" }
+                if zh {
+                    "关闭启动控制台高亮"
+                } else {
+                    "Disable Console Highlighting"
+                }
             } else if zh {
                 "开启启动控制台高亮"
             } else {
@@ -318,7 +359,7 @@ impl SpringPlugin {
         self.runtime_instances = probe_runtime_instances(root, range, &urls);
     }
 
-    fn set_profile(&mut self, root: Option<String>, profile: Option<String>) {
+    fn set_profile(&mut self, root: Option<String>, profile: Option<String>) -> Value {
         if let Some(r) = root.clone() {
             match profile.as_deref().map(str::trim) {
                 None | Some("") | Some("default") => {
@@ -337,7 +378,13 @@ impl SpringPlugin {
             self.update_status_bar(Some(&r));
         }
         host::refresh_view("spring-services");
-        self.push_snapshot_to_webview(root.as_deref());
+        let snapshot = self.build_snapshot_json(root.as_deref());
+        let msg = json!({
+            "op": "snapshot",
+            "snapshot": &snapshot,
+        });
+        let _ = host::post_view_message("spring", &msg.to_string());
+        snapshot
     }
 
     fn push_snapshot_to_webview(&mut self, root: Option<&str>) {
@@ -427,9 +474,15 @@ impl SpringPlugin {
         let bean_idx = BeanLookupIndex::build(model, active_profile.as_deref());
         let mut inj_by_owner: HashMap<&str, Vec<&crate::model::InjectionSite>> = HashMap::new();
         for inj in model.files.values().flat_map(|f| f.injections.iter()) {
-            inj_by_owner.entry(inj.owner_bean.as_str()).or_default().push(inj);
+            inj_by_owner
+                .entry(inj.owner_bean.as_str())
+                .or_default()
+                .push(inj);
             if inj.owner_class != inj.owner_bean {
-                inj_by_owner.entry(inj.owner_class.as_str()).or_default().push(inj);
+                inj_by_owner
+                    .entry(inj.owner_class.as_str())
+                    .or_default()
+                    .push(inj);
             }
         }
         let beans_json: Vec<Value> = model
@@ -478,7 +531,8 @@ impl SpringPlugin {
             .collect();
 
         let runtime_paths = extract_runtime_mapping_paths(&self.runtime_instances);
-        let endpoints = unified_endpoints_for_panel(model, active_profile.as_deref(), &runtime_paths);
+        let endpoints =
+            unified_endpoints_for_panel(model, active_profile.as_deref(), &runtime_paths);
 
         let config_files_json: Vec<Value> = model
             .all_config_files()
@@ -561,7 +615,8 @@ impl SpringPlugin {
                     .map(|m| {
                         let errors = crate::data_jpa::validate_repository_method(r, m, &entities);
                         let derived = if m.query.is_none() {
-                            parse_derived_query(&m.name).map(|ast| ast.to_jpql_preview(&r.entity_type))
+                            parse_derived_query(&m.name)
+                                .map(|ast| ast.to_jpql_preview(&r.entity_type))
                         } else {
                             None
                         };
@@ -659,7 +714,11 @@ impl SpringPlugin {
         })
     }
 
-    fn find_endpoint_for_command(&mut self, ctx: &Invocation<'_>, arg: Option<&str>) -> Option<(EndpointDef, String, String)> {
+    fn find_endpoint_for_command(
+        &mut self,
+        ctx: &Invocation<'_>,
+        arg: Option<&str>,
+    ) -> Option<(EndpointDef, String, String)> {
         let root = self.ensure_active_scanned(Some(ctx), false, false)?;
         let active_profile = self.active_profile_for_root(Some(&root));
         let model = self.cache.projects.get(&root)?;
@@ -696,7 +755,10 @@ impl SpringPlugin {
                 let ep = facts
                     .endpoints
                     .iter()
-                    .find(|e| e.line == caret_line || position_contains(e.range, Position::new(caret_line, 0)))
+                    .find(|e| {
+                        e.line == caret_line
+                            || position_contains(e.range, Position::new(caret_line, 0))
+                    })
                     .or_else(|| {
                         facts
                             .endpoints
@@ -724,7 +786,7 @@ impl SpringPlugin {
             .cache
             .projects
             .keys()
-            .filter(|r| path.starts_with(r.as_str()))
+            .filter(|r| path_within_root(r, path))
             .max_by_key(|r| r.len())
             .cloned()
         {
@@ -744,7 +806,7 @@ impl SpringPlugin {
             .cache
             .projects
             .keys()
-            .filter(|r| path.starts_with(r.as_str()))
+            .filter(|r| path_within_root(r, path))
             .max_by_key(|r| r.len())
             .cloned()
         {
@@ -765,12 +827,7 @@ impl SpringPlugin {
             && let Ok(root) = p.root()
         {
             self.last_project_root = Some(root.clone());
-            if self
-                .cache
-                .projects
-                .get(&root)
-                .is_none_or(|m| !m.scanned)
-            {
+            if self.cache.projects.get(&root).is_none_or(|m| !m.scanned) {
                 let prof = self.active_profile_for_root(Some(&root));
                 scan_project(&mut self.cache, &p, prof.as_deref(), false, false);
             }
@@ -781,7 +838,11 @@ impl SpringPlugin {
         prof
     }
 
-    fn cmd_switch_profile(&mut self, ctx: &Invocation<'_>, arg: Option<&str>) -> Result<Option<String>, Error> {
+    fn cmd_switch_profile(
+        &mut self,
+        ctx: &Invocation<'_>,
+        arg: Option<&str>,
+    ) -> Result<Option<String>, Error> {
         let root = self.ensure_active_scanned(Some(ctx), false, false);
         let zh = is_zh();
         let chosen = if let Some(a) = arg {
@@ -792,22 +853,36 @@ impl SpringPlugin {
                 && let Some(model) = self.cache.projects.get(r)
             {
                 for p in model.all_profiles() {
-                    items.push(
-                        PickItem::new(&p, &p)
-                            .description(if zh { "激活该 Spring Profile" } else { "Activate Spring profile" }),
-                    );
+                    items.push(PickItem::new(&p, &p).description(if zh {
+                        "激活该 Spring Profile"
+                    } else {
+                        "Activate Spring profile"
+                    }));
                 }
             }
-            items.push(
-                PickItem::new("__custom__", if zh { "自定义 Profile 名称..." } else { "Enter custom profile name..." }),
-            );
+            items.push(PickItem::new(
+                "__custom__",
+                if zh {
+                    "自定义 Profile 名称..."
+                } else {
+                    "Enter custom profile name..."
+                },
+            ));
             match host::pick(
-                if zh { "切换激活的 Spring Profile" } else { "Switch Active Spring Profile" },
+                if zh {
+                    "切换激活的 Spring Profile"
+                } else {
+                    "Switch Active Spring Profile"
+                },
                 &items,
             )? {
                 None => return Ok(None),
                 Some(k) if k == "__custom__" => host::input(
-                    if zh { "输入 Spring Profile（例如 dev,test，留空恢复默认）" } else { "Enter Spring profile (e.g. dev,test; empty for default)" },
+                    if zh {
+                        "输入 Spring Profile（例如 dev,test，留空恢复默认）"
+                    } else {
+                        "Enter Spring profile (e.g. dev,test; empty for default)"
+                    },
                     self.active_profile_for_root(root.as_deref()).as_deref(),
                 )?,
                 Some(k) => Some(k),
@@ -832,7 +907,11 @@ impl SpringPlugin {
         Ok(Some(display.to_owned()))
     }
 
-    fn cmd_compare_profiles(&mut self, ctx: &Invocation<'_>, arg: Option<&str>) -> Result<Option<String>, Error> {
+    fn cmd_compare_profiles(
+        &mut self,
+        ctx: &Invocation<'_>,
+        arg: Option<&str>,
+    ) -> Result<Option<String>, Error> {
         let root = self
             .ensure_active_scanned(Some(ctx), false, false)
             .ok_or_else(|| Error::NotFound("No open Spring project".into()))?;
@@ -853,14 +932,22 @@ impl SpringPlugin {
         } else {
             let items: Vec<PickItem> = profiles.iter().map(|p| PickItem::new(p, p)).collect();
             let Some(l) = host::pick(
-                if zh { "选择左侧基准 Profile" } else { "Select Left (Base) Profile" },
+                if zh {
+                    "选择左侧基准 Profile"
+                } else {
+                    "Select Left (Base) Profile"
+                },
                 &items,
             )?
             else {
                 return Ok(None);
             };
             let Some(r) = host::pick(
-                if zh { "选择右侧对比 Profile" } else { "Select Right (Target) Profile" },
+                if zh {
+                    "选择右侧对比 Profile"
+                } else {
+                    "Select Right (Target) Profile"
+                },
                 &items,
             )?
             else {
@@ -884,13 +971,18 @@ impl SpringPlugin {
             right: render_effective_for_diff(&eff2),
             left_label: Some(format!("Profile: {left_p}")),
             right_label: Some(format!("Profile: {right_p}")),
-            title: Some(format!("Spring Effective Config Diff ({left_p} ↔ {right_p})")),
+            title: Some(format!(
+                "Spring Effective Config Diff ({left_p} ↔ {right_p})"
+            )),
         };
         host::open_diff(&diff, Some("spring-profile-diff.properties"))?;
         Ok(Some(format!("{left_p}|{right_p}")))
     }
 
-    fn cmd_convert_yaml_properties(&mut self, ctx: &Invocation<'_>) -> Result<Option<String>, Error> {
+    fn cmd_convert_yaml_properties(
+        &mut self,
+        ctx: &Invocation<'_>,
+    ) -> Result<Option<String>, Error> {
         let ed = ctx
             .editor()
             .ok_or_else(|| Error::NotFound("No focused editor".into()))?;
@@ -937,7 +1029,10 @@ impl SpringPlugin {
         Ok(Some(target_lang.into()))
     }
 
-    fn cmd_convert_field_to_constructor(&mut self, ctx: &Invocation<'_>) -> Result<Option<String>, Error> {
+    fn cmd_convert_field_to_constructor(
+        &mut self,
+        ctx: &Invocation<'_>,
+    ) -> Result<Option<String>, Error> {
         let zh = is_zh();
         let ed = ctx
             .editor()
@@ -957,7 +1052,18 @@ impl SpringPlugin {
             return Ok(None);
         }
         let doc = ed.document()?;
-        let Some(edits) = convert_field_injection_to_constructor(&doc.text) else {
+        let edits = match ed
+            .selections()
+            .ok()
+            .and_then(|selections| selections.into_iter().next())
+        {
+            Some(selection) => {
+                convert_field_injection_to_constructor_at(&doc.text, selection.start)
+            }
+            // Legacy hosts without selections retain the original first-class behavior.
+            None => convert_field_injection_to_constructor(&doc.text),
+        };
+        let Some(edits) = edits else {
             host::notify(
                 NotificationLevel::Info,
                 "Spring Refactor",
@@ -982,7 +1088,10 @@ impl SpringPlugin {
         Ok(Some("converted".into()))
     }
 
-    fn cmd_navigate_bean_candidates(&mut self, ctx: &Invocation<'_>) -> Result<Option<String>, Error> {
+    fn cmd_navigate_bean_candidates(
+        &mut self,
+        ctx: &Invocation<'_>,
+    ) -> Result<Option<String>, Error> {
         let zh = is_zh();
         let ed = ctx
             .editor()
@@ -1033,11 +1142,17 @@ impl SpringPlugin {
                 }
             }
         }
-        if locs.is_empty() {
+        if locs.is_empty()
+            && facts
+                .beans
+                .iter()
+                .any(|b| b.line == at.line || position_contains(b.name_range, at))
+        {
+            let bean_idx = BeanLookupIndex::build(model, prof.as_deref());
             for b in &facts.beans {
                 if b.line == at.line || position_contains(b.name_range, at) {
                     for inj in model.all_injections() {
-                        let (_, targets) = resolve_injection(model, inj, prof.as_deref());
+                        let (_, targets) = bean_idx.resolve(inj);
                         if targets.iter().any(|t| t.bean_id == b.id) {
                             locs.push((
                                 format!("{}.{}", inj.owner_class, inj.field_or_param_name),
@@ -1056,7 +1171,10 @@ impl SpringPlugin {
                         for other in &f.event_sites {
                             if other.kind != ev.kind && other.event_type == ev.event_type {
                                 locs.push((
-                                    other.method_name.clone().unwrap_or_else(|| other.event_type.clone()),
+                                    other
+                                        .method_name
+                                        .clone()
+                                        .unwrap_or_else(|| other.event_type.clone()),
                                     other.file.clone(),
                                     SpringProjectModel::to_location(&other.file, other.range),
                                 ));
@@ -1091,7 +1209,11 @@ impl SpringPlugin {
             .map(|(i, (title, desc, _))| PickItem::new(&i.to_string(), title).description(desc))
             .collect();
         if let Some(chosen) = host::pick(
-            if zh { "跳转到 Spring Bean / 注入点" } else { "Navigate to Spring Bean Candidate" },
+            if zh {
+                "跳转到 Spring Bean / 注入点"
+            } else {
+                "Navigate to Spring Bean Candidate"
+            },
             &items,
         )? && let Ok(idx) = chosen.parse::<usize>()
             && let Some((_, _, loc)) = locs.get(idx)
@@ -1102,7 +1224,11 @@ impl SpringPlugin {
         Ok(None)
     }
 
-    fn cmd_explain_cron(&mut self, ctx: &Invocation<'_>, arg: Option<&str>) -> Result<Option<String>, Error> {
+    fn cmd_explain_cron(
+        &mut self,
+        ctx: &Invocation<'_>,
+        arg: Option<&str>,
+    ) -> Result<Option<String>, Error> {
         let zh = is_zh();
         let mut expr = arg.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
         if expr.is_none()
@@ -1119,10 +1245,23 @@ impl SpringPlugin {
             if let Some((q, _)) = quoted_string_at(&doc.text, &idx, pos) {
                 expr = Some(q);
             } else {
-                let root = self.ensure_active_scanned(Some(ctx), false, false).unwrap_or_default();
+                let root = self
+                    .ensure_active_scanned(Some(ctx), false, false)
+                    .unwrap_or_default();
                 let prof = self.active_profile_for_root(Some(&root));
-                self.cache.update_file(&root, &ed.path(), &ed.language(), &doc.text, prof.as_deref());
-                if let Some(facts) = self.cache.projects.get(&root).and_then(|m| m.files.get(&ed.path())) {
+                self.cache.update_file(
+                    &root,
+                    &ed.path(),
+                    &ed.language(),
+                    &doc.text,
+                    prof.as_deref(),
+                );
+                if let Some(facts) = self
+                    .cache
+                    .projects
+                    .get(&root)
+                    .and_then(|m| m.files.get(&ed.path()))
+                {
                     expr = facts
                         .scheduled_sites
                         .iter()
@@ -1135,7 +1274,11 @@ impl SpringPlugin {
         let raw = match expr {
             Some(v) => v,
             None => match host::input(
-                if zh { "输入 6 位 Spring Cron 表达式（秒 分 时 日 月 周）" } else { "Enter 6-field Spring Cron expression (sec min hour dom month dow)" },
+                if zh {
+                    "输入 6 位 Spring Cron 表达式（秒 分 时 日 月 周）"
+                } else {
+                    "Enter 6-field Spring Cron expression (sec min hour dom month dow)"
+                },
                 Some("0 */15 * * * *"),
             )? {
                 Some(val) => val,
@@ -1152,7 +1295,11 @@ impl SpringPlugin {
             format!("`{raw}` → {}", exp.summary_en)
         };
         host::notify(
-            if exp.valid { NotificationLevel::Info } else { NotificationLevel::Warning },
+            if exp.valid {
+                NotificationLevel::Info
+            } else {
+                NotificationLevel::Warning
+            },
             "Spring Cron",
             &summary,
         );
@@ -1160,12 +1307,20 @@ impl SpringPlugin {
         Ok(Some(summary))
     }
 
-    fn cmd_connect_actuator(&mut self, ctx: &Invocation<'_>, arg: Option<&str>) -> Result<Option<String>, Error> {
+    fn cmd_connect_actuator(
+        &mut self,
+        ctx: &Invocation<'_>,
+        arg: Option<&str>,
+    ) -> Result<Option<String>, Error> {
         let zh = is_zh();
         let url = match arg {
             Some(u) if !u.trim().is_empty() => u.trim().to_owned(),
             _ => match host::input(
-                if zh { "输入 Spring Boot Actuator 地址（例如 http://localhost:8080/actuator）" } else { "Spring Boot Actuator base URL (e.g. http://localhost:8080/actuator)" },
+                if zh {
+                    "输入 Spring Boot Actuator 地址（例如 http://localhost:8080/actuator）"
+                } else {
+                    "Spring Boot Actuator base URL (e.g. http://localhost:8080/actuator)"
+                },
                 Some("http://localhost:8080/actuator"),
             )? {
                 Some(v) => v.trim().to_owned(),
@@ -1173,7 +1328,9 @@ impl SpringPlugin {
             },
         };
         if !(url.starts_with("http://") || url.starts_with("https://")) {
-            return Err(Error::Invalid("Actuator URL must start with http:// or https://".into()));
+            return Err(Error::Invalid(
+                "Actuator URL must start with http:// or https://".into(),
+            ));
         }
         let clean = url.trim_end_matches('/').to_owned();
         if !self.custom_actuator_urls.contains(&clean) {
@@ -1188,182 +1345,216 @@ impl SpringPlugin {
             NotificationLevel::Info,
             "Spring Actuator",
             &if zh {
-                format!("已添加并探测 `{clean}`，当前在线实例数：{}。", self.runtime_instances.len())
+                format!(
+                    "已添加并探测 `{clean}`，当前在线实例数：{}。",
+                    self.runtime_instances.len()
+                )
             } else {
-                format!("Probed `{clean}` ({} live instance(s)).", self.runtime_instances.len())
+                format!(
+                    "Probed `{clean}` ({} live instance(s)).",
+                    self.runtime_instances.len()
+                )
             },
         );
         Ok(Some(clean))
     }
 
-    fn handle_webview_rpc(&mut self, id: Value, method: &str, params: &Value, ctx: &Invocation<'_>) {
-        let result: Result<Value, String> = (|| {
-            match method {
-                "project.snapshot" => {
-                    let root = self.ensure_active_scanned(Some(ctx), false, false);
-                    Ok(self.build_snapshot_json(root.as_deref()))
-                }
-                "project.refresh" => {
-                    let root = self.ensure_active_scanned(Some(ctx), true, true);
-                    self.update_status_bar(root.as_deref());
-                    host::refresh_view("spring-services");
-                    Ok(self.build_snapshot_json(root.as_deref()))
-                }
-                "profile.set" => {
-                    let root = self.ensure_active_scanned(Some(ctx), false, false);
-                    let prof = params
-                        .get("profile")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                    self.set_profile(root.clone(), prof);
-                    Ok(self.build_snapshot_json(root.as_deref()))
-                }
-                "profile.diff" => {
-                    let l = params.get("leftProfile").and_then(Value::as_str).unwrap_or("default");
-                    let r = params.get("rightProfile").and_then(Value::as_str).unwrap_or("default");
-                    self.cmd_compare_profiles(ctx, Some(&format!("{l}|{r}")))
-                        .map(|_| json!({ "ok": true }))
-                        .map_err(|e| e.to_string())
-                }
-                "config.convert" => {
-                    let fmt = params.get("format").and_then(Value::as_str).unwrap_or("yaml");
-                    let text = params.get("text").and_then(Value::as_str).unwrap_or("");
-                    let converted = if fmt == "yaml" {
-                        yaml_to_properties(text)?
-                    } else {
-                        properties_to_yaml(text)?
-                    };
-                    Ok(json!({ "converted": converted }))
-                }
-                "editor.open" => {
-                    let path = params
-                        .get("path")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| "missing path".to_owned())?;
-                    let line = params.get("line").and_then(Value::as_u64).unwrap_or(0) as u32;
-                    let col = params.get("character").and_then(Value::as_u64).unwrap_or(0) as u32;
-                    host::open_location(path, line, col).map_err(|e| e.to_string())?;
-                    Ok(json!({ "ok": true }))
-                }
-                "clipboard.copy" => {
-                    let text = params.get("text").and_then(Value::as_str).unwrap_or("");
-                    host::copy_to_clipboard(text).map_err(|e| e.to_string())?;
-                    Ok(json!({ "ok": true }))
-                }
-                "endpoint.curl" => {
-                    let ep_id = params.get("id").and_then(Value::as_str).unwrap_or("");
-                    let root = self.ensure_active_scanned(Some(ctx), false, false);
-                    let prof = self.active_profile_for_root(root.as_deref());
-                    let model = root
-                        .as_deref()
-                        .and_then(|r| self.cache.projects.get(r))
-                        .ok_or_else(|| "no indexed Spring project".to_owned())?;
-                    let (base_host, ctx_path) = resolve_base_url(model, prof.as_deref());
-                    let items = unified_endpoints_for_panel(model, prof.as_deref(), &[]);
-                    let item = items
-                        .iter()
-                        .find(|x| x.id == ep_id)
-                        .ok_or_else(|| "endpoint not found".to_owned())?;
-                    let ep = model
-                        .all_endpoints()
-                        .into_iter()
-                        .find(|e| e.file == item.file && e.line == item.line)
-                        .ok_or_else(|| "endpoint source missing".to_owned())?;
-                    let curl = format_curl(ep, &base_host, &ctx_path);
-                    let _ = host::copy_to_clipboard(&curl);
-                    Ok(json!({ "curl": curl }))
-                }
-                "spel.validate" => {
-                    let expr = params.get("expression").and_then(Value::as_str).unwrap_or("");
-                    let v = validate_spel(expr);
-                    Ok(json!({
-                        "valid": v.valid,
-                        "summary": v.summary,
-                        "error": v.error,
-                        "beanRefs": v.bean_refs.into_iter().map(|(b, _)| b).collect::<Vec<_>>(),
-                        "propRefs": v.prop_refs.into_iter().map(|(p, _)| p).collect::<Vec<_>>(),
-                    }))
-                }
-                "cron.explain" => {
-                    let expr = params.get("expression").and_then(Value::as_str).unwrap_or("");
-                    let e = parse_and_explain_cron(expr);
-                    Ok(json!({
-                        "valid": e.valid,
-                        "summaryEn": e.summary_en,
-                        "summaryZh": e.summary_zh,
-                        "fields": e.fields,
-                        "error": e.error,
-                    }))
-                }
-                "runtime.refresh" => {
-                    let root = self.ensure_active_scanned(Some(ctx), false, false);
-                    self.probe_runtime(root.as_deref());
-                    host::refresh_view("spring-services");
-                    Ok(json!({ "instances": self.runtime_instances }))
-                }
-                "runtime.connect" => {
-                    let url = params.get("url").and_then(Value::as_str).unwrap_or("");
-                    self.cmd_connect_actuator(ctx, Some(url))
-                        .map_err(|e| e.to_string())?;
-                    Ok(json!({ "instances": self.runtime_instances }))
-                }
-                "runtime.setLogger" => {
-                    let inst_id = params.get("instanceId").and_then(Value::as_str).unwrap_or("");
-                    let logger = params.get("logger").and_then(Value::as_str).unwrap_or("ROOT");
-                    let level = params.get("level").and_then(Value::as_str);
-                    let inst = self
-                        .runtime_instances
-                        .iter()
-                        .find(|i| i.id == inst_id)
-                        .ok_or_else(|| "runtime instance not found".to_owned())?
-                        .clone();
-                    set_runtime_logger_level(&inst, logger, level)?;
-                    let root = self.current_root();
-                    self.probe_runtime(root.as_deref());
-                    host::refresh_view("spring-services");
-                    Ok(json!({ "instances": self.runtime_instances }))
-                }
-                "runtime.openBrowser" => {
-                    let inst_id = params.get("instanceId").and_then(Value::as_str).unwrap_or("");
-                    let url = self
-                        .runtime_instances
-                        .iter()
-                        .find(|i| i.id == inst_id)
-                        .map(|inst| {
-                            if let Some(p) = inst.server_port {
-                                format!("http://localhost:{p}{}", inst.context_path)
-                            } else {
-                                inst.base_url.clone()
-                            }
-                        })
-                        .ok_or_else(|| "runtime instance not found".to_owned())?;
-                    host::open_url(&url).map_err(|e| e.to_string())?;
-                    Ok(json!({ "url": url }))
-                }
-                "datasource.sync" => {
-                    let project = self
-                        .resolve_project(Some(ctx))
-                        .ok_or_else(|| "no open project".to_owned())?;
-                    let root = self.ensure_project_scanned(&project, false, false);
-                    let prof = self.active_profile_for_root(Some(&root));
-                    let model = self
-                        .cache
-                        .projects
-                        .get(&root)
-                        .ok_or_else(|| "Spring model unavailable".to_owned())?;
-                    let name = sync_datasource_to_openidea(&project, model, prof.as_deref())?;
-                    Ok(json!({ "name": name }))
-                }
-                "console.toggle" => {
-                    let next = !self.is_console_highlighting_enabled();
-                    self.console_highlight_override = Some(next);
-                    self.persist_console_override();
-                    self.sync_console_rules();
-                    self.update_status_bar(self.current_root().as_deref());
-                    Ok(json!({ "enabled": next }))
-                }
-                other => Err(format!("Unknown RPC method: {other}")),
+    fn handle_webview_rpc(
+        &mut self,
+        id: Value,
+        method: &str,
+        params: &Value,
+        ctx: &Invocation<'_>,
+    ) {
+        let result: Result<Value, String> = (|| match method {
+            "project.snapshot" => {
+                let root = self.ensure_active_scanned(Some(ctx), false, false);
+                Ok(self.build_snapshot_json(root.as_deref()))
             }
+            "project.refresh" => {
+                let root = self.ensure_active_scanned(Some(ctx), true, true);
+                self.update_status_bar(root.as_deref());
+                host::refresh_view("spring-services");
+                Ok(self.build_snapshot_json(root.as_deref()))
+            }
+            "profile.set" => {
+                let root = self.ensure_active_scanned(Some(ctx), false, false);
+                let prof = params
+                    .get("profile")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let snapshot = self.set_profile(root.clone(), prof);
+                Ok(snapshot)
+            }
+            "profile.diff" => {
+                let l = params
+                    .get("leftProfile")
+                    .and_then(Value::as_str)
+                    .unwrap_or("default");
+                let r = params
+                    .get("rightProfile")
+                    .and_then(Value::as_str)
+                    .unwrap_or("default");
+                self.cmd_compare_profiles(ctx, Some(&format!("{l}|{r}")))
+                    .map(|_| json!({ "ok": true }))
+                    .map_err(|e| e.to_string())
+            }
+            "config.convert" => {
+                let fmt = params
+                    .get("format")
+                    .and_then(Value::as_str)
+                    .unwrap_or("yaml");
+                let text = params.get("text").and_then(Value::as_str).unwrap_or("");
+                let converted = if fmt == "yaml" {
+                    yaml_to_properties(text)?
+                } else {
+                    properties_to_yaml(text)?
+                };
+                Ok(json!({ "converted": converted }))
+            }
+            "editor.open" => {
+                let path = params
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing path".to_owned())?;
+                let line = params.get("line").and_then(Value::as_u64).unwrap_or(0) as u32;
+                let col = params.get("character").and_then(Value::as_u64).unwrap_or(0) as u32;
+                host::open_location(path, line, col).map_err(|e| e.to_string())?;
+                Ok(json!({ "ok": true }))
+            }
+            "clipboard.copy" => {
+                let text = params.get("text").and_then(Value::as_str).unwrap_or("");
+                host::copy_to_clipboard(text).map_err(|e| e.to_string())?;
+                Ok(json!({ "ok": true }))
+            }
+            "endpoint.curl" => {
+                let ep_id = params.get("id").and_then(Value::as_str).unwrap_or("");
+                let root = self.ensure_active_scanned(Some(ctx), false, false);
+                let prof = self.active_profile_for_root(root.as_deref());
+                let model = root
+                    .as_deref()
+                    .and_then(|r| self.cache.projects.get(r))
+                    .ok_or_else(|| "no indexed Spring project".to_owned())?;
+                let (base_host, ctx_path) = resolve_base_url(model, prof.as_deref());
+                let items = unified_endpoints_for_panel(model, prof.as_deref(), &[]);
+                let item = items
+                    .iter()
+                    .find(|x| x.id == ep_id)
+                    .ok_or_else(|| "endpoint not found".to_owned())?;
+                let ep = model
+                    .all_endpoints()
+                    .into_iter()
+                    .find(|e| e.file == item.file && e.line == item.line)
+                    .ok_or_else(|| "endpoint source missing".to_owned())?;
+                let curl = format_curl(ep, &base_host, &ctx_path);
+                let _ = host::copy_to_clipboard(&curl);
+                Ok(json!({ "curl": curl }))
+            }
+            "spel.validate" => {
+                let expr = params
+                    .get("expression")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let v = validate_spel(expr);
+                Ok(json!({
+                    "valid": v.valid,
+                    "summary": v.summary,
+                    "error": v.error,
+                    "beanRefs": v.bean_refs.into_iter().map(|(b, _)| b).collect::<Vec<_>>(),
+                    "propRefs": v.prop_refs.into_iter().map(|(p, _)| p).collect::<Vec<_>>(),
+                }))
+            }
+            "cron.explain" => {
+                let expr = params
+                    .get("expression")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let e = parse_and_explain_cron(expr);
+                Ok(json!({
+                    "valid": e.valid,
+                    "summaryEn": e.summary_en,
+                    "summaryZh": e.summary_zh,
+                    "fields": e.fields,
+                    "error": e.error,
+                }))
+            }
+            "runtime.refresh" => {
+                let root = self.ensure_active_scanned(Some(ctx), false, false);
+                self.probe_runtime(root.as_deref());
+                host::refresh_view("spring-services");
+                Ok(json!({ "instances": self.runtime_instances }))
+            }
+            "runtime.connect" => {
+                let url = params.get("url").and_then(Value::as_str).unwrap_or("");
+                self.cmd_connect_actuator(ctx, Some(url))
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({ "instances": self.runtime_instances }))
+            }
+            "runtime.setLogger" => {
+                let inst_id = params
+                    .get("instanceId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let logger = params
+                    .get("logger")
+                    .and_then(Value::as_str)
+                    .unwrap_or("ROOT");
+                let level = params.get("level").and_then(Value::as_str);
+                let inst = self
+                    .runtime_instances
+                    .iter()
+                    .find(|i| i.id == inst_id)
+                    .ok_or_else(|| "runtime instance not found".to_owned())?
+                    .clone();
+                set_runtime_logger_level(&inst, logger, level)?;
+                let root = self.current_root();
+                self.probe_runtime(root.as_deref());
+                host::refresh_view("spring-services");
+                Ok(json!({ "instances": self.runtime_instances }))
+            }
+            "runtime.openBrowser" => {
+                let inst_id = params
+                    .get("instanceId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let url = self
+                    .runtime_instances
+                    .iter()
+                    .find(|i| i.id == inst_id)
+                    .map(|inst| {
+                        if let Some(p) = inst.server_port {
+                            format!("http://localhost:{p}{}", inst.context_path)
+                        } else {
+                            inst.base_url.clone()
+                        }
+                    })
+                    .ok_or_else(|| "runtime instance not found".to_owned())?;
+                host::open_url(&url).map_err(|e| e.to_string())?;
+                Ok(json!({ "url": url }))
+            }
+            "datasource.sync" => {
+                let project = self
+                    .resolve_project(Some(ctx))
+                    .ok_or_else(|| "no open project".to_owned())?;
+                let root = self.ensure_project_scanned(&project, false, false);
+                let prof = self.active_profile_for_root(Some(&root));
+                let model = self
+                    .cache
+                    .projects
+                    .get(&root)
+                    .ok_or_else(|| "Spring model unavailable".to_owned())?;
+                let name = sync_datasource_to_openidea(&project, model, prof.as_deref())?;
+                Ok(json!({ "name": name }))
+            }
+            "console.toggle" => {
+                let next = !self.is_console_highlighting_enabled();
+                self.console_highlight_override = Some(next);
+                self.persist_console_override();
+                self.sync_console_rules();
+                self.update_status_bar(self.current_root().as_deref());
+                Ok(json!({ "enabled": next }))
+            }
+            other => Err(format!("Unknown RPC method: {other}")),
         })();
 
         let reply = match result {
@@ -1540,7 +1731,9 @@ impl Plugin for SpringPlugin {
                     &if zh {
                         format!("索引已刷新：发现 {beans} 个 Bean，{endpoints} 个端点。")
                     } else {
-                        format!("Spring project index refreshed: {beans} bean(s), {endpoints} endpoint(s).")
+                        format!(
+                            "Spring project index refreshed: {beans} bean(s), {endpoints} endpoint(s)."
+                        )
                     },
                 );
                 Ok(Some(format!("{beans}:{endpoints}")))
@@ -1555,7 +1748,9 @@ impl Plugin for SpringPlugin {
                     && let Some(ed) = ctx.editor()
                     && let Ok(doc) = ed.document()
                 {
-                    let root = self.ensure_active_scanned(Some(ctx), false, false).unwrap_or_default();
+                    let root = self
+                        .ensure_active_scanned(Some(ctx), false, false)
+                        .unwrap_or_default();
                     let prof = self.active_profile_for_root(Some(&root));
                     self.cache.update_file(
                         &root,
@@ -1593,7 +1788,11 @@ impl Plugin for SpringPlugin {
                 let full_path = join_context_path(&ctx_path, &ep.full_path);
                 let url = format!("{base_host}{full_path}");
                 host::copy_to_clipboard(&url)?;
-                host::notify(NotificationLevel::Info, "Spring Web", &format!("Copied: {url}"));
+                host::notify(
+                    NotificationLevel::Info,
+                    "Spring Web",
+                    &format!("Copied: {url}"),
+                );
                 Ok(Some(url))
             }
             "copy-endpoint-curl" => {
@@ -1603,7 +1802,11 @@ impl Plugin for SpringPlugin {
                 };
                 let curl = format_curl(&ep, &base_host, &ctx_path);
                 host::copy_to_clipboard(&curl)?;
-                host::notify(NotificationLevel::Info, "Spring Web", &format!("Copied: {curl}"));
+                host::notify(
+                    NotificationLevel::Info,
+                    "Spring Web",
+                    &format!("Copied: {curl}"),
+                );
                 Ok(Some(curl))
             }
             "explain-cron" => self.cmd_explain_cron(ctx, arg),
@@ -1684,7 +1887,11 @@ impl Plugin for SpringPlugin {
                     NotificationLevel::Info,
                     "Spring Console",
                     if next {
-                        if zh { "已启用 Spring Boot 控制台日志高亮。" } else { "Spring Boot console highlighting enabled." }
+                        if zh {
+                            "已启用 Spring Boot 控制台日志高亮。"
+                        } else {
+                            "Spring Boot console highlighting enabled."
+                        }
                     } else if zh {
                         "已禁用 Spring Boot 控制台日志高亮。"
                     } else {
@@ -1699,7 +1906,12 @@ impl Plugin for SpringPlugin {
 }
 
 impl Views for SpringPlugin {
-    fn render(&mut self, view: &str, _viewport: Option<Viewport>, ctx: &Invocation) -> Result<View, Error> {
+    fn render(
+        &mut self,
+        view: &str,
+        _viewport: Option<Viewport>,
+        ctx: &Invocation,
+    ) -> Result<View, Error> {
         match view {
             "spring" => Ok(View::message("Spring & Spring Boot")),
             "spring-services" => {
@@ -1735,10 +1947,18 @@ impl Views for SpringPlugin {
                         if let Some(m) = root.as_deref().and_then(|r| self.cache.projects.get(r))
                             && let Some(b) = m.all_beans().into_iter().find(|x| x.id == bean_id)
                         {
-                            let _ = host::open_location(&b.file, b.name_range.start.line, b.name_range.start.character);
+                            let _ = host::open_location(
+                                &b.file,
+                                b.name_range.start.line,
+                                b.name_range.start.character,
+                            );
                         }
                     } else if let Some(inst_id) = key.strip_prefix("app:") {
-                        self.open_webview_tab("runtime", json!({ "instanceId": inst_id }), Some(ctx));
+                        self.open_webview_tab(
+                            "runtime",
+                            json!({ "instanceId": inst_id }),
+                            Some(ctx),
+                        );
                     }
                     Ok(())
                 }
@@ -1900,7 +2120,13 @@ impl SearchProvider for SpringPlugin {
         let Some(model) = root.as_deref().and_then(|r| self.cache.projects.get(r)) else {
             return Ok(SearchPage::default());
         };
-        Ok(search_category(model, prof.as_deref(), category, query, limit))
+        Ok(search_category(
+            model,
+            prof.as_deref(),
+            category,
+            query,
+            limit,
+        ))
     }
 }
 
@@ -2020,10 +2246,19 @@ public interface RemoteClient {
     }
 
     fn seed_project(mock: &MockHost) {
-        mock.add_file("/project/src/main/java/com/example/demo/OrderService.java", sample_service_java());
-        mock.add_file("/project/src/main/java/com/example/demo/Components.java", sample_repos_java());
+        mock.add_file(
+            "/project/src/main/java/com/example/demo/OrderService.java",
+            sample_service_java(),
+        );
+        mock.add_file(
+            "/project/src/main/java/com/example/demo/Components.java",
+            sample_repos_java(),
+        );
         mock.add_file("/project/src/main/resources/application.yml", sample_yaml());
-        mock.add_file("/project/src/main/resources/application-dev.yml", "server:\n  port: 8099\n");
+        mock.add_file(
+            "/project/src/main/resources/application-dev.yml",
+            "server:\n  port: 8099\n",
+        );
     }
 
     #[test]
@@ -2035,11 +2270,7 @@ public interface RemoteClient {
             plugin_id: "ruyimg.spring".into(),
             plugin_version: "0.1.0".into(),
             api_version: "1.15".into(),
-            capabilities: vec![
-                "project.read".into(),
-                "storage".into(),
-                "events".into(),
-            ],
+            capabilities: vec!["project.read".into(), "storage".into(), "events".into()],
         };
         plugin.activate(&ctx).unwrap();
         assert!(!mock.console_rules().is_empty());
@@ -2055,10 +2286,14 @@ public interface RemoteClient {
         seed_project(&mock);
         let mut plugin = SpringPlugin::default();
         let inv = mock.invocation();
-        let res = plugin.run_command("switch-profile", &inv, Some("dev")).unwrap();
+        let res = plugin
+            .run_command("switch-profile", &inv, Some("dev"))
+            .unwrap();
         assert_eq!(res.as_deref(), Some("dev"));
         assert_eq!(
-            mock.status_items().get(STATUS_BAR_ID).map(|s| s.text.as_str()),
+            mock.status_items()
+                .get(STATUS_BAR_ID)
+                .map(|s| s.text.as_str()),
             Some("Spring: dev")
         );
         assert!(mock.storage().contains_key(STORAGE_PROFILES_KEY));
@@ -2076,9 +2311,27 @@ public interface RemoteClient {
             sample_service_java(),
             &[(7, 4, 7, 4)],
         );
-        let out = plugin.run_command("convert-field-to-constructor", &inv, None).unwrap();
+        let out = plugin
+            .run_command("convert-field-to-constructor", &inv, None)
+            .unwrap();
         assert_eq!(out.as_deref(), Some("converted"));
-        assert!(mock.editor_text().contains("public OrderService(PaymentClient paymentClient)"));
+        assert!(
+            mock.editor_text()
+                .contains("public OrderService(PaymentClient paymentClient)")
+        );
+
+        let multiple_classes = "class Plain {}\nclass Injectable { @Autowired Repo repo; }\n";
+        mock.open_editor(
+            "/project/src/main/java/com/example/demo/Multiple.java",
+            "java",
+            multiple_classes,
+            &[(0, 3, 0, 3)],
+        );
+        let skipped = plugin
+            .run_command("convert-field-to-constructor", &inv, None)
+            .unwrap();
+        assert_eq!(skipped, None);
+        assert_eq!(mock.editor_text(), multiple_classes);
 
         mock.open_editor(
             "/project/src/main/resources/application.yml",
@@ -2086,7 +2339,9 @@ public interface RemoteClient {
             "server:\n  port: 8081\n",
             &[(0, 0, 0, 0)],
         );
-        let conv = plugin.run_command("convert-yaml-properties", &inv, None).unwrap();
+        let conv = plugin
+            .run_command("convert-yaml-properties", &inv, None)
+            .unwrap();
         assert_eq!(conv.as_deref(), Some("properties"));
     }
 
@@ -2108,10 +2363,14 @@ public interface RemoteClient {
         let mut plugin = SpringPlugin::default();
         let inv = mock.invocation();
 
-        let beans = plugin.search("spring-beans", "OrderService", 20, &inv).unwrap();
+        let beans = plugin
+            .search("spring-beans", "OrderService", 20, &inv)
+            .unwrap();
         assert!(beans.items.iter().any(|i| i.title.contains("OrderService")));
 
-        let cfg = plugin.search("spring-config", "server.port", 20, &inv).unwrap();
+        let cfg = plugin
+            .search("spring-config", "server.port", 20, &inv)
+            .unwrap();
         assert!(cfg.items.iter().any(|i| i.title.contains("server.port")));
     }
 
@@ -2151,7 +2410,11 @@ public interface RemoteClient {
             &fa_doc,
             Range::new(Position::new(0, 0), Position::new(0, 5)),
         );
-        assert!(actions.iter().any(|a| a.title.contains("application-staging.yml")));
+        assert!(
+            actions
+                .iter()
+                .any(|a| a.title.contains("application-staging.yml"))
+        );
     }
 
     #[test]
@@ -2162,17 +2425,28 @@ public interface RemoteClient {
         let inv = mock.invocation();
 
         let view = plugin.render("spring-services", None, &inv).unwrap();
-        assert!(matches!(view.body, openidea_plugin::views::Body::Message(_)));
+        assert!(matches!(
+            view.body,
+            openidea_plugin::views::Body::Message(_)
+        ));
 
         // Inject a demo Main Boot app to verify tree + details rendering
-        let boot_app = "package com.example.demo;\n@SpringBootApplication\npublic class DemoApplication {}\n";
-        mock.add_file("/project/src/main/java/com/example/demo/DemoApplication.java", boot_app);
+        let boot_app =
+            "package com.example.demo;\n@SpringBootApplication\npublic class DemoApplication {}\n";
+        mock.add_file(
+            "/project/src/main/java/com/example/demo/DemoApplication.java",
+            boot_app,
+        );
         plugin.run_command("refresh-index", &inv, None).unwrap();
         let view2 = plugin.render("spring-services", None, &inv).unwrap();
         assert!(matches!(view2.body, openidea_plugin::views::Body::Tree(ref t) if !t.is_empty()));
 
         plugin
-            .handle("spring", ViewEvent::Message(r#"{"op":"ready"}"#.into()), &inv)
+            .handle(
+                "spring",
+                ViewEvent::Message(r#"{"op":"ready"}"#.into()),
+                &inv,
+            )
             .unwrap();
         plugin
             .handle(
@@ -2215,8 +2489,15 @@ public interface RemoteClient {
             "    public Example() { System.out.println(\"startup work\"); }\n",
             "}\n",
         );
-        mock.open_editor("/project/src/main/java/com/example/Example.java", "java", example_java, &[(3, 4, 3, 4)]);
-        let res = plugin.run_command("convert-field-to-constructor", &inv, None).unwrap();
+        mock.open_editor(
+            "/project/src/main/java/com/example/Example.java",
+            "java",
+            example_java,
+            &[(3, 4, 3, 4)],
+        );
+        let res = plugin
+            .run_command("convert-field-to-constructor", &inv, None)
+            .unwrap();
         assert_eq!(res, None);
         assert_eq!(mock.editor_text(), example_java);
 
@@ -2228,12 +2509,20 @@ public interface RemoteClient {
                 text: example_java.into(),
             },
             openidea_plugin::Range {
-                start: openidea_plugin::Position { line: 3, character: 4 },
-                end: openidea_plugin::Position { line: 3, character: 4 },
+                start: openidea_plugin::Position {
+                    line: 3,
+                    character: 4,
+                },
+                end: openidea_plugin::Position {
+                    line: 3,
+                    character: 4,
+                },
             },
         );
         assert!(
-            !java_actions.iter().any(|a| a.title.contains("constructor injection")),
+            !java_actions
+                .iter()
+                .any(|a| a.title.contains("constructor injection")),
             "must not offer field-to-constructor code action when class already defines a constructor"
         );
 
@@ -2247,15 +2536,40 @@ public interface RemoteClient {
                 text: app_yml.into(),
             },
             openidea_plugin::Range {
-                start: openidea_plugin::Position { line: 0, character: 0 },
-                end: openidea_plugin::Position { line: 0, character: 0 },
+                start: openidea_plugin::Position {
+                    line: 0,
+                    character: 0,
+                },
+                end: openidea_plugin::Position {
+                    line: 0,
+                    character: 0,
+                },
             },
         );
         let convert_action = yml_actions
             .iter()
             .find(|a| a.title == "Spring Boot: Convert YAML to .properties format")
             .expect("expected YAML conversion code action");
-        let converted_text = &convert_action.edits[0].1[0].text;
+        // Conversion stays lazy: resolving opens a new .converted.properties preview and
+        // never replaces the original .yml document with a different syntax.
+        assert!(convert_action.edits.is_empty());
+        assert_eq!(
+            convert_action.data.as_deref(),
+            Some("convert-config:properties")
+        );
+        let resolved_action = plugin
+            .resolve_code_action(
+                &ProviderDoc {
+                    path: "/project/src/main/resources/application.yml".into(),
+                    version: 1,
+                    language: "yaml".into(),
+                    text: app_yml.into(),
+                },
+                convert_action.clone(),
+            )
+            .unwrap();
+        assert!(resolved_action.edits.is_empty());
+        let converted_text = crate::parser_config::yaml_to_properties(app_yml).unwrap();
         assert_eq!(
             converted_text,
             "servers[0].host=api.example.test\nservers[0].port=8080\nservers[1].host=backup.example.test\nservers[1].port=8081\n"
@@ -2270,13 +2584,21 @@ public interface RemoteClient {
                 text: "servers: !bad [unclosed\n".into(),
             },
             openidea_plugin::Range {
-                start: openidea_plugin::Position { line: 0, character: 0 },
-                end: openidea_plugin::Position { line: 0, character: 0 },
+                start: openidea_plugin::Position {
+                    line: 0,
+                    character: 0,
+                },
+                end: openidea_plugin::Position {
+                    line: 0,
+                    character: 0,
+                },
             },
         );
-        assert!(!invalid_yml_actions
-            .iter()
-            .any(|a| a.title == "Spring Boot: Convert YAML to .properties format"));
+        assert!(
+            !invalid_yml_actions
+                .iter()
+                .any(|a| a.title == "Spring Boot: Convert YAML to .properties format")
+        );
     }
 
     #[test]
@@ -2293,8 +2615,15 @@ public interface RemoteClient {
         let edges = plugin.index(&idx_doc);
         assert!(!edges.definitions.is_empty());
 
-        let model = plugin.cache.projects.get("/project").expect("project entry");
-        assert!(!model.scanned, "DocumentIndexer::index must not run scan_project");
+        let model = plugin
+            .cache
+            .projects
+            .get("/project")
+            .expect("project entry");
+        assert!(
+            !model.scanned,
+            "DocumentIndexer::index must not run scan_project"
+        );
         assert_eq!(model.files.len(), 1);
     }
 
@@ -2316,7 +2645,11 @@ public interface RemoteClient {
 
         // Initial panel open scans all 201 files
         plugin
-            .handle("spring", ViewEvent::Message(r#"{"op":"ready"}"#.into()), &inv)
+            .handle(
+                "spring",
+                ViewEvent::Message(r#"{"op":"ready"}"#.into()),
+                &inv,
+            )
             .unwrap();
         let init1_raw = mock
             .view_messages()
@@ -2330,7 +2663,11 @@ public interface RemoteClient {
         assert_eq!(beans1.len(), 201);
         assert!(beans1.iter().any(|b| b["className"] == "OldSvc000"));
         assert!(beans1.iter().any(|b| b["className"] == "OldSvc200"));
-        assert!(!beans1.iter().any(|b| b["className"].as_str().unwrap_or("").starts_with("NewSvc")));
+        assert!(
+            !beans1
+                .iter()
+                .any(|b| b["className"].as_str().unwrap_or("").starts_with("NewSvc"))
+        );
 
         // Seed an extra cached entry (not on disk) to verify `removed` invalidation too
         let removed_path = "/project/src/main/java/com/example/RemovedSvc.java".to_owned();
@@ -2370,7 +2707,11 @@ public interface RemoteClient {
 
         // Reopening the Spring panel triggers deferred scan and reflects all 201 updated beans
         plugin
-            .handle("spring", ViewEvent::Message(r#"{"op":"ready"}"#.into()), &inv)
+            .handle(
+                "spring",
+                ViewEvent::Message(r#"{"op":"ready"}"#.into()),
+                &inv,
+            )
             .unwrap();
         let init2_raw = mock
             .view_messages()
@@ -2384,7 +2725,11 @@ public interface RemoteClient {
         assert_eq!(beans2.len(), 201);
         assert!(beans2.iter().any(|b| b["className"] == "NewSvc000"));
         assert!(beans2.iter().any(|b| b["className"] == "NewSvc200"));
-        assert!(!beans2.iter().any(|b| b["className"].as_str().unwrap_or("").starts_with("OldSvc")));
+        assert!(
+            !beans2
+                .iter()
+                .any(|b| b["className"].as_str().unwrap_or("").starts_with("OldSvc"))
+        );
         assert!(!beans2.iter().any(|b| b["className"] == "RemovedSvc"));
         assert!(plugin.cache.projects.get("/project").unwrap().scanned);
     }

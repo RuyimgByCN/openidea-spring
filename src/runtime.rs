@@ -1,6 +1,8 @@
 use crate::model::{BeanStereotype, SpringProjectModel};
 use crate::parser_config::resolve_effective_properties;
-use crate::text_util::{mask_secret_value, redact_url_credentials};
+use crate::text_util::{
+    clamp_char_boundary, is_sensitive_key, mask_secret_value, paths_overlap, redact_url_credentials,
+};
 use openidea_plugin::details::{Pane, Tab};
 use openidea_plugin::views::{Body, Button, TreeItem, View};
 use openidea_plugin::{HttpRequest, PluginDataSource, Project, host};
@@ -81,15 +83,14 @@ pub fn probe_runtime_instances(
             .map(str::to_owned);
         if let (Some(pr), Some(ir)) = (project_root, inst_root.as_deref())
             && !ir.is_empty()
-            && !ir.starts_with(pr)
-            && !pr.starts_with(ir)
+            && !paths_overlap(pr, ir)
         {
             continue;
         }
         let server_port = info
             .get("serverPort")
             .and_then(Value::as_u64)
-            .map(|p| p as u16);
+            .and_then(|p| u16::try_from(p).ok());
         if let Some(sp) = server_port {
             seen_app_ports.insert(sp);
         }
@@ -169,7 +170,8 @@ pub fn probe_runtime_instances(
             })
             .unwrap_or_else(|| format!("Actuator ({})", url));
 
-        let env_json = fetch_json_text(&format!("{url}/env"), 700).map(|s| sanitize_actuator_env(&s));
+        let env_json =
+            fetch_json_text(&format!("{url}/env"), 700).map(|s| sanitize_actuator_env(&s));
         let beans_json = fetch_json_text(&format!("{url}/beans"), 700);
         let mappings_json = fetch_json_text(&format!("{url}/mappings"), 700);
         let conditions_json = fetch_json_text(&format!("{url}/conditions"), 700);
@@ -213,20 +215,63 @@ pub fn probe_runtime_instances(
     instances
 }
 
-pub fn set_runtime_logger_level(instance: &RuntimeAppInstance, logger_name: &str, level: Option<&str>) -> Result<(), String> {
-    let url = format!("{}/loggers/{}", instance.base_url.trim_end_matches('/'), logger_name);
+pub fn set_runtime_logger_level(
+    instance: &RuntimeAppInstance,
+    logger_name: &str,
+    level: Option<&str>,
+) -> Result<(), String> {
+    if logger_name.trim().is_empty() {
+        return Err("Logger name must not be empty".into());
+    }
+    let url = format!(
+        "{}/loggers/{}",
+        instance.base_url.trim_end_matches('/'),
+        encode_url_path_segment(logger_name)
+    );
     let body = json!({ "configuredLevel": level }).to_string();
-    let mut req = HttpRequest::post(&url, body.into_bytes()).header("Content-Type", "application/json");
+    let mut req =
+        HttpRequest::post(&url, body.into_bytes()).header("Content-Type", "application/json");
     if instance.source == "agent" {
         req = req.header("X-OpenIDEA-Spring", "1");
     }
     req.timeout_ms = Some(2000);
     let resp = host::fetch(&req).map_err(|e| e.to_string())?;
-    if resp.status >= 200 && resp.status < 300 {
-        Ok(())
-    } else {
-        Err(format!("HTTP {} updating logger `{logger_name}`", resp.status))
+    if resp.status < 200 || resp.status >= 300 {
+        return Err(format!(
+            "HTTP {} updating logger `{logger_name}`",
+            resp.status
+        ));
     }
+    if instance.source == "agent" {
+        validate_agent_logger_response(&resp.text())?;
+    }
+    Ok(())
+}
+
+fn validate_agent_logger_response(body: &str) -> Result<(), String> {
+    let value = serde_json::from_str::<Value>(body)
+        .map_err(|_| "Runtime probe returned an invalid logger update response".to_owned())?;
+    if value.get("ok").and_then(Value::as_bool) == Some(true) {
+        return Ok(());
+    }
+    let message = value
+        .get("error")
+        .or_else(|| value.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or("Runtime probe rejected the logger update");
+    Err(message.to_owned())
+}
+
+fn encode_url_path_segment(raw: &str) -> String {
+    let mut encoded = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
 }
 
 pub fn extract_runtime_mapping_paths(instances: &[RuntimeAppInstance]) -> Vec<String> {
@@ -291,14 +336,28 @@ fn extract_url_port(url: &str) -> Option<u16> {
 }
 
 pub fn sanitize_actuator_env(raw: &str) -> String {
+    fn unavailable() -> String {
+        json!({
+            "error": "Environment data could not be parsed and was hidden to prevent secret disclosure.",
+            "redacted": true
+        })
+        .to_string()
+    }
+
     let Ok(mut val) = serde_json::from_str::<Value>(raw) else {
-        return raw.to_owned();
+        return unavailable();
     };
     redact_env_value("", &mut val);
-    serde_json::to_string_pretty(&val).unwrap_or_else(|_| raw.to_owned())
+    serde_json::to_string_pretty(&val).unwrap_or_else(|_| unavailable())
 }
 
 fn redact_env_value(key_hint: &str, val: &mut Value) {
+    // Once a key is sensitive, every nested descendant must be hidden as well.
+    // Strings retain the historical placeholder exception; containers fail closed.
+    if is_sensitive_key(key_hint) && !matches!(val, Value::String(_)) {
+        *val = Value::String("******".into());
+        return;
+    }
     match val {
         Value::Object(map) => {
             let prop_name = map
@@ -307,7 +366,11 @@ fn redact_env_value(key_hint: &str, val: &mut Value) {
                 .map(str::to_owned)
                 .unwrap_or_else(|| key_hint.to_owned());
             for (k, v) in map.iter_mut() {
-                let effective_hint = if k == "value" { prop_name.as_str() } else { k.as_str() };
+                let effective_hint = if k == "value" {
+                    prop_name.as_str()
+                } else {
+                    k.as_str()
+                };
                 redact_env_value(effective_hint, v);
             }
         }
@@ -349,10 +412,17 @@ pub fn render_services_view(
         } else {
             format!(" [{}]", inst.active_profiles.join(","))
         };
-        let detail = format!("{}{port_str}{prof_str} · {}", inst.health_status, inst.source);
+        let detail = format!(
+            "{}{port_str}{prof_str} · {}",
+            inst.health_status, inst.source
+        );
         nodes.push(
             TreeItem::new(&format!("app:{}", inst.id), &inst.app_name)
-                .icon(if inst.health_status == "UP" { "green-checkmark" } else { "server" })
+                .icon(if inst.health_status == "UP" {
+                    "green-checkmark"
+                } else {
+                    "server"
+                })
                 .detail(&detail),
         );
     }
@@ -364,7 +434,11 @@ pub fn render_services_view(
                     i.app_name.eq_ignore_ascii_case(&b.class_name)
                         || i.project_root.as_deref() == Some(m.root.as_str())
                 });
-                let suffix = if already_running { "configured" } else { "offline" };
+                let suffix = if already_running {
+                    "configured"
+                } else {
+                    "offline"
+                };
                 nodes.push(
                     TreeItem::new(&format!("static:{}", b.id), &b.class_name)
                         .icon("spring-boot")
@@ -407,8 +481,16 @@ pub fn render_service_details(
             inst.base_url,
             inst.health_status,
             inst.server_port.map_or("unknown".into(), |p| p.to_string()),
-            if inst.context_path.is_empty() { "/" } else { &inst.context_path },
-            if inst.active_profiles.is_empty() { "default".into() } else { inst.active_profiles.join(", ") },
+            if inst.context_path.is_empty() {
+                "/"
+            } else {
+                &inst.context_path
+            },
+            if inst.active_profiles.is_empty() {
+                "default".into()
+            } else {
+                inst.active_profiles.join(", ")
+            },
             inst.pid.map_or("-".into(), |p| p.to_string()),
             inst.project_root.as_deref().unwrap_or("-"),
         );
@@ -417,27 +499,42 @@ pub fn render_service_details(
             Tab::new(
                 "health",
                 "Health",
-                Pane::Text(pretty_or_msg(inst.health_json.as_deref(), "Health endpoint not exposed.")),
+                Pane::Text(pretty_or_msg(
+                    inst.health_json.as_deref(),
+                    "Health endpoint not exposed.",
+                )),
             ),
             Tab::new(
                 "beans",
                 "Beans",
-                Pane::Text(pretty_or_msg(inst.live_beans_json.as_deref(), "Live Beans snapshot unavailable.")),
+                Pane::Text(pretty_or_msg(
+                    inst.live_beans_json.as_deref(),
+                    "Live Beans snapshot unavailable.",
+                )),
             ),
             Tab::new(
                 "mappings",
                 "Mappings",
-                Pane::Text(pretty_or_msg(inst.mappings_json.as_deref(), "Mappings endpoint not exposed.")),
+                Pane::Text(pretty_or_msg(
+                    inst.mappings_json.as_deref(),
+                    "Mappings endpoint not exposed.",
+                )),
             ),
             Tab::new(
                 "env",
                 "Environment",
-                Pane::Text(pretty_or_msg(inst.env_json.as_deref(), "Env endpoint not exposed.")),
+                Pane::Text(pretty_or_msg(
+                    inst.env_json.as_deref(),
+                    "Env endpoint not exposed.",
+                )),
             ),
             Tab::new(
                 "loggers",
                 "Loggers",
-                Pane::Text(pretty_or_msg(inst.loggers_json.as_deref(), "Loggers endpoint not exposed.")),
+                Pane::Text(pretty_or_msg(
+                    inst.loggers_json.as_deref(),
+                    "Loggers endpoint not exposed.",
+                )),
             ),
         ];
         tabs.truncate(8);
@@ -473,7 +570,8 @@ fn pretty_or_msg(raw: Option<&str>, empty_msg: &str) -> String {
             if let Ok(v) = serde_json::from_str::<Value>(s) {
                 let mut text = serde_json::to_string_pretty(&v).unwrap_or_else(|_| s.to_owned());
                 if text.len() > 900 * 1024 {
-                    text.truncate(900 * 1024);
+                    let boundary = clamp_char_boundary(&text, 900 * 1024);
+                    text.truncate(boundary);
                     text.push_str("\n... (truncated)");
                 }
                 text
@@ -525,7 +623,12 @@ pub fn parse_jdbc_url(
 ) -> Option<ParsedSpringDataSource> {
     let rest = raw_url.trim().strip_prefix("jdbc:")?;
     if let Some(sqlite_rest) = rest.strip_prefix("sqlite:") {
-        let db = sqlite_rest.split('?').next().unwrap_or(sqlite_rest).trim().to_owned();
+        let db = sqlite_rest
+            .split('?')
+            .next()
+            .unwrap_or(sqlite_rest)
+            .trim()
+            .to_owned();
         if db.is_empty() || db == ":memory:" {
             return None;
         }
@@ -540,45 +643,46 @@ pub fn parse_jdbc_url(
         });
     }
 
-    let (driver, after_scheme): (&'static str, &str) = if let Some(r) = rest.strip_prefix("postgresql://") {
-        ("postgres", r)
-    } else if let Some(r) = rest.strip_prefix("mysql://") {
-        ("mysql", r)
-    } else if let Some(r) = rest.strip_prefix("mariadb://") {
-        ("mysql", r)
-    } else if let Some(r) = rest.strip_prefix("clickhouse://") {
-        ("clickhouse", r)
-    } else if let Some(r) = rest.strip_prefix("sqlserver://") {
-        // jdbc:sqlserver://localhost:1433;databaseName=app
-        let (host_port, semi_rest) = match r.split_once(';') {
-            Some((hp, sr)) => (hp, Some(sr)),
-            None => (r, None),
-        };
-        let (host, port) = split_host_port(host_port, 1433);
-        let mut database = None;
-        if let Some(sr) = semi_rest {
-            for kv in sr.split(';') {
-                if let Some((k, v)) = kv.split_once('=')
-                    && k.trim().eq_ignore_ascii_case("databaseName")
-                {
-                    database = Some(v.trim().to_owned());
+    let (driver, after_scheme): (&'static str, &str) =
+        if let Some(r) = rest.strip_prefix("postgresql://") {
+            ("postgres", r)
+        } else if let Some(r) = rest.strip_prefix("mysql://") {
+            ("mysql", r)
+        } else if let Some(r) = rest.strip_prefix("mariadb://") {
+            ("mysql", r)
+        } else if let Some(r) = rest.strip_prefix("clickhouse://") {
+            ("clickhouse", r)
+        } else if let Some(r) = rest.strip_prefix("sqlserver://") {
+            // jdbc:sqlserver://localhost:1433;databaseName=app
+            let (host_port, semi_rest) = match r.split_once(';') {
+                Some((hp, sr)) => (hp, Some(sr)),
+                None => (r, None),
+            };
+            let (host, port) = split_host_port(host_port, 1433);
+            let mut database = None;
+            if let Some(sr) = semi_rest {
+                for kv in sr.split(';') {
+                    if let Some((k, v)) = kv.split_once('=')
+                        && k.trim().eq_ignore_ascii_case("databaseName")
+                    {
+                        database = Some(v.trim().to_owned());
+                    }
                 }
             }
-        }
-        return Some(ParsedSpringDataSource {
-            driver: "sqlServer",
-            host: Some(host),
-            port: Some(port),
-            database,
-            user,
-            password,
-            options: Vec::new(),
-        });
-    } else if let Some(r) = rest.strip_prefix("oracle:thin:@//") {
-        ("oracle", r)
-    } else {
-        return None;
-    };
+            return Some(ParsedSpringDataSource {
+                driver: "sqlServer",
+                host: Some(host),
+                port: Some(port),
+                database,
+                user,
+                password,
+                options: Vec::new(),
+            });
+        } else if let Some(r) = rest.strip_prefix("oracle:thin:@//") {
+            ("oracle", r)
+        } else {
+            return None;
+        };
 
     let (path_part, query_part) = match after_scheme.split_once('?') {
         Some((a, b)) => (a, Some(b)),
@@ -630,7 +734,14 @@ fn split_host_port(hp: &str, default_port: u16) -> (String, u16) {
     {
         return (h.to_owned(), port);
     }
-    (if hp.is_empty() { "localhost".into() } else { hp.to_owned() }, default_port)
+    (
+        if hp.is_empty() {
+            "localhost".into()
+        } else {
+            hp.to_owned()
+        },
+        default_port,
+    )
 }
 
 pub fn sync_datasource_to_openidea(
@@ -706,5 +817,45 @@ mod tests {
         assert!(!sanitized.contains("secret123"));
         assert!(sanitized.contains("******"));
         assert!(sanitized.contains("8080"));
+
+        let invalid = sanitize_actuator_env("not-json password=do-not-disclose");
+        assert!(!invalid.contains("do-not-disclose"));
+        assert!(invalid.contains("redacted"));
+
+        let nested = sanitize_actuator_env(
+            r#"{"credentials":{"nested":{"apiToken":"nested-secret"},"items":["array-secret"]},"server.port":{"value":8080}}"#,
+        );
+        assert!(!nested.contains("nested-secret"));
+        assert!(!nested.contains("array-secret"));
+        assert!(nested.contains("******"));
+        assert!(nested.contains("8080"));
+    }
+
+    #[test]
+    fn pretty_runtime_json_truncates_only_at_utf8_boundaries() {
+        let raw = json!({ "message": "中文😀".repeat(200_000) }).to_string();
+        let pretty = pretty_or_msg(Some(&raw), "missing");
+        assert!(pretty.ends_with("... (truncated)"));
+        assert!(pretty.len() <= 900 * 1024 + 32);
+        assert!(pretty.is_char_boundary(pretty.len() - "\n... (truncated)".len()));
+    }
+
+    #[test]
+    fn logger_names_are_encoded_as_one_url_path_segment() {
+        assert_eq!(
+            encode_url_path_segment("com.example.My Logger/audit%"),
+            "com.example.My%20Logger%2Faudit%25"
+        );
+    }
+
+    #[test]
+    fn agent_logger_updates_require_an_explicit_success_response() {
+        assert!(validate_agent_logger_response(r#"{"ok":true,"source":"jul"}"#).is_ok());
+        assert_eq!(
+            validate_agent_logger_response(r#"{"ok":false,"error":"unsupported"}"#),
+            Err("unsupported".into())
+        );
+        assert!(validate_agent_logger_response("not-json").is_err());
+        assert!(validate_agent_logger_response(r#"{"source":"jul"}"#).is_err());
     }
 }

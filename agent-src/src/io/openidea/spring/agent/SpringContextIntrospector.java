@@ -28,7 +28,7 @@ import java.util.logging.Logger;
  */
 public final class SpringContextIntrospector {
 
-    public static final String AGENT_VERSION = "0.1.0";
+    public static final String AGENT_VERSION = "0.1.4";
     private static final String ADMIN_MBEAN = "org.springframework.boot:type=Admin,name=SpringApplication";
     private static final String LIVE_BEANS_DOMAIN = "openidea.spring";
     private static final String MASKED = "******";
@@ -65,41 +65,81 @@ public final class SpringContextIntrospector {
         if (text == null || text.isEmpty()) {
             return text;
         }
-        int schemeIdx = text.indexOf("://");
-        if (schemeIdx < 0) {
+        StringBuilder out = new StringBuilder(text.length());
+        int cursor = 0;
+        boolean found = false;
+        while (true) {
+            int schemeIdx = text.indexOf("://", cursor);
+            if (schemeIdx < 0) {
+                break;
+            }
+            int authorityStart = schemeIdx + 3;
+            int authorityEnd = text.length();
+            for (int i = authorityStart; i < text.length(); i++) {
+                char c = text.charAt(i);
+                if (c == '/' || Character.isWhitespace(c) || c == '\'' || c == '"' || c == '<' || c == '>') {
+                    authorityEnd = i;
+                    break;
+                }
+            }
+            String authority = text.substring(authorityStart, authorityEnd);
+            out.append(text, cursor, authorityStart);
+            int atIdx = authority.lastIndexOf('@');
+            int colonIdx = atIdx > 0 ? authority.substring(0, atIdx).indexOf(':') : -1;
+            if (atIdx > 0 && colonIdx > 0) {
+                found = true;
+                out.append(authority, 0, colonIdx + 1).append(MASKED).append(authority.substring(atIdx));
+            } else {
+                out.append(authority);
+            }
+            cursor = authorityEnd;
+        }
+        if (!found) {
             return text;
         }
-        int afterScheme = schemeIdx + 3;
-        int atIdx = text.indexOf('@', afterScheme);
-        int slashIdx = text.indexOf('/', afterScheme);
-        if (atIdx > afterScheme && (slashIdx < 0 || atIdx < slashIdx)) {
-            int colonIdx = text.indexOf(':', afterScheme);
-            if (colonIdx > afterScheme && colonIdx < atIdx) {
-                return text.substring(0, colonIdx + 1) + MASKED + text.substring(atIdx);
-            }
-        }
-        return text;
+        out.append(text.substring(cursor));
+        return out.toString();
     }
 
     public static Object maskSensitiveValue(String key, Object value) {
-        if (value == null) {
+        return maskSensitiveValue(key, value, 0, false);
+    }
+
+    private static Object maskSensitiveValue(String key, Object value, int depth, boolean masked) {
+        if (value == null || depth > 16) {
             return null;
         }
+        boolean sensitive = masked || isSensitiveKey(key);
         if (value instanceof Map<?, ?> || value instanceof CompositeData || value instanceof TabularData) {
-            return sanitizeObject(key, value, 0);
+            return sanitizeObject(key, value, depth, sensitive);
         }
-        if (isSensitiveKey(key)) {
+        if (sensitive) {
             return MASKED;
         }
         if (value instanceof CharSequence) {
             return redactUrlCredentials(value.toString());
         }
-        return sanitizeObject(key, value, 0);
+        return sanitizeObject(key, value, depth, false);
     }
 
     private static Object sanitizeObject(String parentKey, Object obj, int depth) {
+        return sanitizeObject(parentKey, obj, depth, isSensitiveKey(parentKey));
+    }
+
+    private static Object sanitizeObject(String parentKey, Object obj, int depth, boolean masked) {
         if (obj == null || depth > 16) {
             return null;
+        }
+        if (masked && !(obj instanceof Map<?, ?>) && !(obj instanceof CompositeData) && !(obj instanceof TabularData)) {
+            return MASKED;
+        }
+        if (obj instanceof TabularData) {
+            TabularData td = (TabularData) obj;
+            List<Object> rows = new ArrayList<>();
+            for (Object row : td.values()) {
+                rows.add(sanitizeObject(parentKey, row, depth + 1, masked));
+            }
+            return rows;
         }
         if (obj instanceof Map<?, ?>) {
             Map<String, Object> out = new LinkedHashMap<>();
@@ -109,36 +149,26 @@ public final class SpringContextIntrospector {
             for (Map.Entry<?, ?> entry : m.entrySet()) {
                 String k = String.valueOf(entry.getKey());
                 Object v = entry.getValue();
-                if ("value".equals(k) && propertyKey != null && isSensitiveKey(propertyKey)) {
-                    out.put(k, MASKED);
-                } else if ("value".equals(k) && isSensitiveKey(parentKey)) {
-                    out.put(k, MASKED);
-                } else {
-                    out.put(k, maskSensitiveValue(k, v));
-                }
+                boolean childMasked = masked || ("value".equals(k) && isSensitiveKey(propertyKey));
+                out.put(k, maskSensitiveValue(k, v, depth + 1, childMasked));
             }
             return out;
         }
         if (obj instanceof CompositeData) {
             CompositeData cd = (CompositeData) obj;
             Map<String, Object> out = new LinkedHashMap<>();
+            Object nameHint = cd.getCompositeType().containsKey("name") ? cd.get("name") : null;
+            String propertyKey = nameHint instanceof String ? (String) nameHint : null;
             for (String k : cd.getCompositeType().keySet()) {
-                out.put(k, maskSensitiveValue(k, cd.get(k)));
+                boolean childMasked = masked || ("value".equals(k) && isSensitiveKey(propertyKey));
+                out.put(k, maskSensitiveValue(k, cd.get(k), depth + 1, childMasked));
             }
             return out;
-        }
-        if (obj instanceof TabularData) {
-            TabularData td = (TabularData) obj;
-            List<Object> rows = new ArrayList<>();
-            for (Object row : td.values()) {
-                rows.add(sanitizeObject(parentKey, row, depth + 1));
-            }
-            return rows;
         }
         if (obj instanceof Iterable<?>) {
             List<Object> list = new ArrayList<>();
             for (Object item : (Iterable<?>) obj) {
-                list.add(sanitizeObject(parentKey, item, depth + 1));
+                list.add(sanitizeObject(parentKey, item, depth + 1, masked));
             }
             return list;
         }
@@ -146,7 +176,7 @@ public final class SpringContextIntrospector {
             int len = java.lang.reflect.Array.getLength(obj);
             List<Object> list = new ArrayList<>(len);
             for (int i = 0; i < len; i++) {
-                list.add(sanitizeObject(parentKey, java.lang.reflect.Array.get(obj, i), depth + 1));
+                list.add(sanitizeObject(parentKey, java.lang.reflect.Array.get(obj, i), depth + 1, masked));
             }
             return list;
         }
@@ -358,6 +388,15 @@ public final class SpringContextIntrospector {
         out.put("logger", loggerName);
         out.put("configuredLevel", configuredLevel);
 
+        Level julLevel;
+        try {
+            julLevel = mapToJulLevel(configuredLevel);
+        } catch (IllegalArgumentException e) {
+            out.put("ok", false);
+            out.put("error", e.getMessage());
+            return out;
+        }
+
         MBeanServer mbs = ManagementFactory.getPlatformMBeanServer();
         try {
             ObjectName on = findActuatorMBean(mbs, "Loggers");
@@ -391,12 +430,17 @@ public final class SpringContextIntrospector {
             out.put("jmxError", t.getMessage());
         }
 
-        // Fallback to JUL logger
-        Logger jul = Logger.getLogger(loggerName);
-        Level level = mapToJulLevel(configuredLevel);
-        jul.setLevel(level);
-        out.put("ok", true);
-        out.put("source", "jul");
+        // Fallback only changes JUL; the source prevents callers mistaking it for Logback/Log4j2.
+        try {
+            Logger jul = Logger.getLogger(loggerName);
+            jul.setLevel(julLevel);
+            out.put("ok", true);
+            out.put("source", "jul");
+        } catch (Throwable t) {
+            out.put("ok", false);
+            out.put("source", "jul");
+            out.put("error", t.getMessage() != null ? t.getMessage() : t.getClass().getName());
+        }
         return out;
     }
 
@@ -422,7 +466,7 @@ public final class SpringContextIntrospector {
             case "FINEST":
                 return Level.FINEST;
             default:
-                return Level.INFO;
+                throw new IllegalArgumentException("Invalid configuredLevel: " + s);
         }
     }
 

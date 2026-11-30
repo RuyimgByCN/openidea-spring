@@ -1,7 +1,7 @@
 use crate::boot_metadata::MetadataIndex;
 use crate::data_jpa::parse_derived_query;
 use crate::endpoints::{join_context_path, resolve_base_url};
-use crate::index::{BeanLookupIndex, ProjectCache, resolve_injection};
+use crate::index::{BeanLookupIndex, ProjectCache};
 use crate::model::{EndpointKind, SpringProjectModel, WiringStatus};
 use crate::parser_config::{config_entry_at, resolve_effective_properties};
 use crate::spel_cron::{parse_and_explain_cron, validate_spel};
@@ -9,6 +9,7 @@ use crate::text_util::{normalize_relaxed_key, position_contains};
 use openidea_plugin::hover::{Document, Hover};
 use openidea_plugin::inlay_hints::{InlayHint, InlayKind};
 use openidea_plugin::{Position, Range};
+use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug)]
 pub struct InlayPrefs {
@@ -40,14 +41,15 @@ pub fn hover(
 ) -> Option<Hover> {
     let model = cache.model_for_doc(&doc.path, &doc.language, &doc.text, active_profile);
     let facts = model.files.get(&doc.path)?;
-    let eff = resolve_effective_properties(&model.all_config_files(), active_profile);
-    let cp_classes = model.all_config_prop_classes();
-    let meta_idx = MetadataIndex::build(&model.custom_metadata, &cp_classes);
 
-    // 1. Config file hover: rich Spring Boot documentation + effective values across profiles
+    // 1. Config file hover: rich Spring Boot documentation + effective values across profiles.
+    // Build the project-wide config context only when the caret actually targets a property.
     if let Some(cf) = &facts.config_file
         && let Some(entry) = config_entry_at(cf, at)
     {
+        let eff = resolve_effective_properties(&model.all_config_files(), active_profile);
+        let cp_classes = model.all_config_prop_classes();
+        let meta_idx = MetadataIndex::build(&model.custom_metadata, &cp_classes);
         for ph in &entry.placeholders {
             if position_contains(ph.full_range, at) {
                 let rk = normalize_relaxed_key(&ph.key);
@@ -55,11 +57,18 @@ pub fn hover(
                     .iter()
                     .find(|p| p.relaxed_key == rk)
                     .map(|p| format!("`{}` ({})", p.masked_value, p.source_profile))
-                    .or_else(|| ph.default_value.as_ref().map(|d| format!("`{d}` (default)")))
+                    .or_else(|| {
+                        ph.default_value
+                            .as_ref()
+                            .map(|d| format!("`{d}` (default)"))
+                    })
                     .unwrap_or_else(|| "*unresolved*".into());
                 return Some(
-                    Hover::new(format!("**Spring Placeholder** `${{{}}}`\n\nEffective value: {resolved}", ph.key))
-                        .range(ph.full_range),
+                    Hover::new(format!(
+                        "**Spring Placeholder** `${{{}}}`\n\nEffective value: {resolved}",
+                        ph.key
+                    ))
+                    .range(ph.full_range),
                 );
             }
         }
@@ -101,7 +110,11 @@ pub fn hover(
         {
             let ex = parse_and_explain_cron(cron);
             if ex.valid {
-                let summary = if is_zh { &ex.summary_zh } else { &ex.summary_en };
+                let summary = if is_zh {
+                    &ex.summary_zh
+                } else {
+                    &ex.summary_en
+                };
                 let fields_md: Vec<String> = ex
                     .fields
                     .iter()
@@ -125,7 +138,10 @@ pub fn hover(
         if position_contains(sp.range, at) {
             let v = validate_spel(&sp.expr);
             let msg = if v.valid {
-                format!("**Spring Expression Language (SpEL)**\n\n`{}`\n\n{}", sp.expr, v.summary)
+                format!(
+                    "**Spring Expression Language (SpEL)**\n\n`{}`\n\n{}",
+                    sp.expr, v.summary
+                )
             } else {
                 format!("**Invalid SpEL**: {}", v.error.unwrap_or_default())
             };
@@ -139,10 +155,18 @@ pub fn hover(
             && let Some(key) = &v.prop_key
         {
             let rk = normalize_relaxed_key(key);
+            let eff = resolve_effective_properties(&model.all_config_files(), active_profile);
+            let cp_classes = model.all_config_prop_classes();
+            let meta_idx = MetadataIndex::build(&model.custom_metadata, &cp_classes);
             let resolved = eff
                 .iter()
                 .find(|p| p.relaxed_key == rk)
-                .map(|p| format!("`{}` (from `{}` [{}])", p.masked_value, p.source_file, p.source_profile))
+                .map(|p| {
+                    format!(
+                        "`{}` (from `{}` [{}])",
+                        p.masked_value, p.source_file, p.source_profile
+                    )
+                })
                 .or_else(|| v.default_value.as_ref().map(|d| format!("`{d}` (default)")))
                 .unwrap_or_else(|| "*not defined in active profile*".into());
             let doc_desc = meta_idx
@@ -159,54 +183,71 @@ pub fn hover(
         }
     }
 
-    // 5. Injection site hover
-    for inj in &facts.injections {
-        if position_contains(inj.range, at) || position_contains(inj.type_range, at) {
-            let (status, targets) = resolve_injection(model, inj, active_profile);
-            let target_list: Vec<String> = targets
-                .iter()
-                .map(|t| {
-                    format!(
-                        "- `{}` (`{}`){}",
-                        t.bean_name,
-                        t.class_name,
-                        if t.is_primary { " **[Primary]**" } else { "" }
-                    )
-                })
-                .collect();
-            let md = match status {
-                WiringStatus::Resolved => format!(
-                    "**Spring Autowired Dependency**\n\nTarget bean:\n{}",
-                    target_list.join("\n")
-                ),
-                WiringStatus::Ambiguous => format!(
-                    "**Ambiguous Spring Dependency** ({} candidates)\n\n{}",
-                    targets.len(),
-                    target_list.join("\n")
-                ),
-                WiringStatus::Missing => {
-                    format!("**Unresolved Spring Dependency**: no bean matching `{}`", inj.target_type)
-                }
-                WiringStatus::OptionalMissing => {
-                    format!("**Optional Spring Dependency**: `{}` (no candidates)", inj.target_type)
-                }
-            };
-            return Some(Hover::new(md).range(inj.type_range));
-        }
+    // 5. Injection site hover. Reuse one project type index instead of scanning all beans per lookup.
+    if let Some(inj) = facts
+        .injections
+        .iter()
+        .find(|inj| position_contains(inj.range, at) || position_contains(inj.type_range, at))
+    {
+        let bean_idx = BeanLookupIndex::build(model, active_profile);
+        let (status, targets) = bean_idx.resolve(inj);
+        let target_list: Vec<String> = targets
+            .iter()
+            .map(|t| {
+                format!(
+                    "- `{}` (`{}`){}",
+                    t.bean_name,
+                    t.class_name,
+                    if t.is_primary { " **[Primary]**" } else { "" }
+                )
+            })
+            .collect();
+        let md = match status {
+            WiringStatus::Resolved => format!(
+                "**Spring Autowired Dependency**\n\nTarget bean:\n{}",
+                target_list.join("\n")
+            ),
+            WiringStatus::Ambiguous => format!(
+                "**Ambiguous Spring Dependency** ({} candidates)\n\n{}",
+                targets.len(),
+                target_list.join("\n")
+            ),
+            WiringStatus::Missing => {
+                format!(
+                    "**Unresolved Spring Dependency**: no bean matching `{}`",
+                    inj.target_type
+                )
+            }
+            WiringStatus::OptionalMissing => {
+                format!(
+                    "**Optional Spring Dependency**: `{}` (no candidates)",
+                    inj.target_type
+                )
+            }
+        };
+        return Some(Hover::new(md).range(inj.type_range));
     }
 
     // 6. Bean class / @Bean method hover
     for b in &facts.beans {
         if position_contains(b.name_range, at) {
+            let bean_idx = BeanLookupIndex::build(model, active_profile);
             let inj_count = model
                 .all_injections()
                 .into_iter()
                 .filter(|i| {
-                    let (_, ts) = resolve_injection(model, i, active_profile);
+                    let (_, ts) = bean_idx.resolve(i);
                     ts.iter().any(|t| t.bean_id == b.id)
                 })
                 .count();
-            let mut md = format!("**Spring Bean** `{}` · {}\n\n- Class: `{}`\n- Scope: `{}`\n- Injected by: {} site(s)", b.name, b.stereotype.label(), b.class_fqn, b.scope, inj_count);
+            let mut md = format!(
+                "**Spring Bean** `{}` · {}\n\n- Class: `{}`\n- Scope: `{}`\n- Injected by: {} site(s)",
+                b.name,
+                b.stereotype.label(),
+                b.class_fqn,
+                b.scope,
+                inj_count
+            );
             if b.is_primary {
                 md.push_str("\n- `@Primary`");
             }
@@ -275,70 +316,88 @@ pub fn inlay_hints(
     };
     let mut hints = Vec::new();
 
-    if prefs.value_hints && !facts.value_sites.is_empty() {
-        let eff = resolve_effective_properties(&model.all_config_files(), active_profile);
-        for v in &facts.value_sites {
-            if v.line < range.start.line || v.line > range.end.line {
-                continue;
-            }
-            if let Some(key) = &v.prop_key {
-                let rk = normalize_relaxed_key(key);
-                let val = eff
-                    .iter()
-                    .find(|p| p.relaxed_key == rk)
-                    .map(|p| format!("= {} [{}]", p.masked_value, p.source_profile))
-                    .or_else(|| v.default_value.as_ref().map(|d| format!("= {d} [default]")));
-                if let Some(label) = val {
-                    hints.push(
-                        InlayHint::new(v.full_range.end, label)
-                            .kind(InlayKind::Other)
-                            .tooltip(format!("Resolved value of `{key}`"))
-                            .padding_left(),
-                    );
+    if prefs.value_hints {
+        let visible_values: Vec<_> = facts
+            .value_sites
+            .iter()
+            .filter(|v| v.line >= range.start.line && v.line <= range.end.line)
+            .collect();
+        if !visible_values.is_empty() {
+            let eff = resolve_effective_properties(&model.all_config_files(), active_profile);
+            let eff_by_key: HashMap<&str, _> =
+                eff.iter().map(|p| (p.relaxed_key.as_str(), p)).collect();
+            for v in visible_values {
+                if let Some(key) = &v.prop_key {
+                    let rk = normalize_relaxed_key(key);
+                    let val = eff_by_key
+                        .get(rk.as_str())
+                        .map(|p| format!("= {} [{}]", p.masked_value, p.source_profile))
+                        .or_else(|| v.default_value.as_ref().map(|d| format!("= {d} [default]")));
+                    if let Some(label) = val {
+                        hints.push(
+                            InlayHint::new(v.full_range.end, label)
+                                .kind(InlayKind::Other)
+                                .tooltip(format!("Resolved value of `{key}`"))
+                                .padding_left(),
+                        );
+                    }
                 }
             }
         }
     }
 
-    if prefs.bean_hints && !facts.injections.is_empty() {
-        let bean_idx = BeanLookupIndex::build(model, active_profile);
-        if bean_idx.has_beans() {
-            for inj in &facts.injections {
-                if inj.line < range.start.line || inj.line > range.end.line {
-                    continue;
-                }
-                let (status, targets) = bean_idx.resolve(inj);
-                if status == WiringStatus::Resolved && let Some(t) = targets.first()
-                    && t.class_name != inj.target_type
-                {
-                    hints.push(
-                        InlayHint::new(inj.range.end, format!("→ {}", t.class_name))
-                            .kind(InlayKind::Type)
-                            .tooltip(format!("Injected bean `{}` ({})", t.bean_name, t.class_name))
-                            .padding_left(),
-                    );
+    if prefs.bean_hints {
+        let visible_injections: Vec<_> = facts
+            .injections
+            .iter()
+            .filter(|inj| inj.line >= range.start.line && inj.line <= range.end.line)
+            .collect();
+        if !visible_injections.is_empty() {
+            let bean_idx = BeanLookupIndex::build(model, active_profile);
+            if bean_idx.has_beans() {
+                for inj in visible_injections {
+                    let (status, targets) = bean_idx.resolve(inj);
+                    if status == WiringStatus::Resolved
+                        && let Some(t) = targets.first()
+                        && t.class_name != inj.target_type
+                    {
+                        hints.push(
+                            InlayHint::new(inj.range.end, format!("→ {}", t.class_name))
+                                .kind(InlayKind::Type)
+                                .tooltip(format!(
+                                    "Injected bean `{}` ({})",
+                                    t.bean_name, t.class_name
+                                ))
+                                .padding_left(),
+                        );
+                    }
                 }
             }
         }
     }
 
     if prefs.endpoint_hints {
-        let (_, ctx_path) = resolve_base_url(model, active_profile);
-        for ep in &facts.endpoints {
-            if ep.line < range.start.line || ep.line > range.end.line {
-                continue;
-            }
-            if ep.kind == EndpointKind::FeignClient {
-                continue;
-            }
-            let full = join_context_path(&ctx_path, &ep.full_path);
-            if full != ep.raw_path {
-                hints.push(
-                    InlayHint::new(ep.range.end, format!("{} {full}", ep.methods.join("|")))
-                        .kind(InlayKind::Other)
-                        .tooltip("Full resolved Spring endpoint path")
-                        .padding_left(),
-                );
+        let visible_endpoints: Vec<_> = facts
+            .endpoints
+            .iter()
+            .filter(|ep| {
+                ep.line >= range.start.line
+                    && ep.line <= range.end.line
+                    && ep.kind != EndpointKind::FeignClient
+            })
+            .collect();
+        if !visible_endpoints.is_empty() {
+            let (_, ctx_path) = resolve_base_url(model, active_profile);
+            for ep in visible_endpoints {
+                let full = join_context_path(&ctx_path, &ep.full_path);
+                if full != ep.raw_path {
+                    hints.push(
+                        InlayHint::new(ep.range.end, format!("{} {full}", ep.methods.join("|")))
+                            .kind(InlayKind::Other)
+                            .tooltip("Full resolved Spring endpoint path")
+                            .padding_left(),
+                    );
+                }
             }
         }
     }
@@ -365,4 +424,99 @@ pub fn inlay_hints(
 
     let _ = SpringProjectModel::to_location;
     hints
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn config_hover_and_visible_inlays_keep_effective_values() {
+        let mut cache = ProjectCache::default();
+        cache.update_file_lazy(
+            "/p",
+            "/p/application.yml",
+            "yaml",
+            "server:\n  port: 9091\n",
+        );
+        let config_doc = Document {
+            path: "/p/application.yml".into(),
+            language: "yaml".into(),
+            version: 1,
+            text: "server:\n  port: 9091\n".into(),
+        };
+        let entry_at = cache.projects["/p"].files[&config_doc.path]
+            .config_file
+            .as_ref()
+            .unwrap()
+            .entries[0]
+            .key_range
+            .start;
+        let config_hover = hover(&mut cache, &config_doc, entry_at, None, false).unwrap();
+        assert!(config_hover.markdown.contains("server.port"));
+        assert!(config_hover.markdown.contains("9091"));
+
+        let java = "@Service class Svc { @Value(\"${server.port}\") int port; }";
+        cache.update_file_lazy("/p", "/p/Svc.java", "java", java);
+        let java_doc = Document {
+            path: "/p/Svc.java".into(),
+            language: "java".into(),
+            version: 1,
+            text: java.into(),
+        };
+        let value_line = cache.projects["/p"].files[&java_doc.path].value_sites[0].line;
+        let prefs = InlayPrefs {
+            enabled: true,
+            value_hints: true,
+            bean_hints: false,
+            endpoint_hints: false,
+            cron_hints: false,
+        };
+        let outside = Range::new(
+            Position::new(value_line + 1, 0),
+            Position::new(value_line + 2, 0),
+        );
+        assert!(inlay_hints(&mut cache, &java_doc, outside, None, prefs, false).is_empty());
+        let visible = Range::new(Position::new(value_line, 0), Position::new(value_line, 80));
+        let hints = inlay_hints(&mut cache, &java_doc, visible, None, prefs, false);
+        assert_eq!(hints.len(), 1);
+        assert!(hints[0].label.contains("9091"));
+    }
+
+    /// Run explicitly with `cargo test large_project_hover_benchmark -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "performance benchmark"]
+    fn large_project_hover_benchmark() {
+        const FILES: usize = 1_200;
+        let mut cache = ProjectCache::default();
+        let mut first_text = String::new();
+        for i in 0..FILES {
+            let path = format!("/big/Svc{i:04}.java");
+            let text = format!(
+                "@Service public class Svc{i:04} {{ @Autowired Svc{:04} next; }}",
+                (i + 1) % FILES
+            );
+            if i == 0 {
+                first_text = text.clone();
+            }
+            cache.update_file_lazy("/big", &path, "java", &text);
+        }
+        let doc = Document {
+            path: "/big/Svc0000.java".into(),
+            language: "java".into(),
+            version: 1,
+            text: first_text,
+        };
+        let at = cache.projects["/big"].files[&doc.path].beans[0]
+            .name_range
+            .start;
+        let started = Instant::now();
+        let result = hover(&mut cache, &doc, at, None, false);
+        assert!(result.is_some_and(|h| h.markdown.contains("Injected by: 1 site(s)")));
+        eprintln!(
+            "large-project bean hover: {FILES} files in {:?}",
+            started.elapsed()
+        );
+    }
 }

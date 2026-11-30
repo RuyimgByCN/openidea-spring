@@ -90,15 +90,25 @@ export class BridgeClient {
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`RPC timeout: ${method}`));
+        if (this.pending.delete(id)) {
+          reject(new Error(`RPC timeout: ${method}`));
+        }
       }, timeoutMs);
       this.pending.set(id, {
         resolve: resolve as (v: unknown) => void,
         reject,
         timer,
       });
-      this.postFn(JSON.stringify({ op: "rpc", id, method, params }));
+      try {
+        this.postFn(JSON.stringify({ op: "rpc", id, method, params }));
+      } catch (err) {
+        const entry = this.pending.get(id);
+        if (entry) {
+          this.pending.delete(id);
+          clearTimeout(entry.timer);
+          reject(err instanceof Error ? err : new Error(String(err)));
+        }
+      }
     });
   }
 
@@ -111,7 +121,7 @@ export class BridgeClient {
         snapshot: DEMO_SNAPSHOT,
       });
     }
-    return new Promise<InitPayload>((resolve) => {
+    return new Promise<InitPayload>((resolve, reject) => {
       let settled = false;
       const off = this.onPush((msg) => {
         if (msg.op === "init" && !settled) {
@@ -125,15 +135,19 @@ export class BridgeClient {
         if (!settled) {
           settled = true;
           off();
-          resolve({
-            op: "init",
-            locale: "en",
-            pending: null,
-            snapshot: DEMO_SNAPSHOT,
-          });
+          reject(new Error("Init timeout"));
         }
       }, timeoutMs);
-      this.postFn(JSON.stringify({ op: "ready" }));
+      try {
+        this.postFn(JSON.stringify({ op: "ready" }));
+      } catch (err) {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          off();
+          reject(err instanceof Error ? err : new Error(String(err)));
+        }
+      }
     });
   }
 }

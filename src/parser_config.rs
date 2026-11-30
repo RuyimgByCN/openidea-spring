@@ -1,6 +1,9 @@
 use crate::model::{ConfigEntry, ConfigFile, ConfigFormat, EffectiveProperty};
 use crate::parser_xml::extract_placeholders;
-use crate::text_util::{LineIndex, mask_secret_value, normalize_relaxed_key};
+use crate::text_util::{
+    LineIndex, active_profiles, mask_secret_value, normalize_relaxed_key,
+    profile_expression_matches,
+};
 use openidea_plugin::Range;
 use serde::Deserialize;
 use serde_yaml_ng::Value as YamlValue;
@@ -134,7 +137,12 @@ pub fn parse_config_file(path: &str, text: &str) -> ConfigFile {
     }
 }
 
-fn parse_properties_file(path: &str, text: &str, profile: Option<String>, idx: &LineIndex) -> ConfigFile {
+fn parse_properties_file(
+    path: &str,
+    text: &str,
+    profile: Option<String>,
+    idx: &LineIndex,
+) -> ConfigFile {
     let mut entries = Vec::new();
     let mut seen_per_doc: BTreeSet<String> = BTreeSet::new();
     let mut duplicate_keys = Vec::new();
@@ -176,15 +184,22 @@ fn parse_properties_file(path: &str, text: &str, profile: Option<String>, idx: &
         while count_trailing_backslashes(&combined) % 2 == 1 && line_idx + 1 < lines.len() {
             combined.pop();
             line_idx += 1;
-            combined.push_str(lines[line_idx].trim_end_matches('\r').trim_start_matches([' ', '\t', '\x0c']));
+            combined.push_str(
+                lines[line_idx]
+                    .trim_end_matches('\r')
+                    .trim_start_matches([' ', '\t', '\x0c']),
+            );
         }
 
         let lead_ws = raw_line.len() - raw_line.trim_start().len();
         if let Some((sep_pos, _)) = find_prop_separator(&combined) {
             let raw_key = combined[..sep_pos].trim();
             let key = unescape_properties_token(raw_key).unwrap_or_else(|_| raw_key.to_owned());
-            let raw_val = combined[sep_pos + 1..].trim_start_matches([' ', '\t', '\x0c']).to_owned();
-            let value = unescape_properties_token(&raw_val).unwrap_or_else(|_| unquote_value(&raw_val));
+            let raw_val = combined[sep_pos + 1..]
+                .trim_start_matches([' ', '\t', '\x0c'])
+                .to_owned();
+            let value =
+                unescape_properties_token(&raw_val).unwrap_or_else(|_| unquote_value(&raw_val));
 
             let key_abs_start = line_start_byte + bom_bytes + lead_ws;
             let key_abs_end = (key_abs_start + key.len()).min(text.len());
@@ -257,6 +272,21 @@ fn find_prop_separator(line: &str) -> Option<(usize, char)> {
     None
 }
 
+fn join_yaml_stack(stack: &[(usize, String)]) -> String {
+    let mut key = String::new();
+    for (_, segment) in stack {
+        if segment.starts_with('[') {
+            key.push_str(segment);
+        } else {
+            if !key.is_empty() {
+                key.push('.');
+            }
+            key.push_str(segment);
+        }
+    }
+    key
+}
+
 fn parse_yaml_file(path: &str, text: &str, profile: Option<String>, idx: &LineIndex) -> ConfigFile {
     let mut entries: Vec<crate::model::ConfigEntry> = Vec::new();
     let mut duplicate_keys = Vec::new();
@@ -298,7 +328,7 @@ fn parse_yaml_file(path: &str, text: &str, profile: Option<String>, idx: &LineIn
         }
 
         let indent = raw_line.bytes().take_while(|b| *b == b' ').count();
-        // Handle YAML list item `- value` attached to current stack key
+        // Handle YAML list items, including the common `- key: value` mapping form.
         if let Some(item_rest) = trimmed.strip_prefix('-')
             && (item_rest.is_empty() || item_rest.starts_with(' '))
         {
@@ -307,9 +337,70 @@ fn parse_yaml_file(path: &str, text: &str, profile: Option<String>, idx: &LineIn
             }
             let item_val = item_rest.trim();
             if !item_val.is_empty() && !stack.is_empty() {
-                // Append list item to last entry of same prefix if applicable
-                let prefix = stack.iter().map(|(_, k)| k.as_str()).collect::<Vec<_>>().join(".");
-                if let Some(last) = entries.iter_mut().rev().find(|e: &&mut ConfigEntry| e.key == prefix) {
+                let prefix = join_yaml_stack(&stack);
+                if let Some(item_colon) = find_yaml_colon(item_rest) {
+                    let key_segment = unquote_value(item_rest[..item_colon].trim());
+                    if !key_segment.is_empty() {
+                        let sequence_prefix = format!("{prefix}[");
+                        let next_index = entries[doc_start_entry_idx..]
+                            .iter()
+                            .filter_map(|entry| {
+                                entry
+                                    .key
+                                    .strip_prefix(&sequence_prefix)
+                                    .and_then(|rest| rest.split(']').next())
+                                    .and_then(|index| index.parse::<usize>().ok())
+                            })
+                            .max()
+                            .map_or(0, |index| index + 1);
+                        stack.push((indent, format!("[{next_index}]")));
+                        stack.push((indent + 2, key_segment));
+                        let full_key = join_yaml_stack(&stack);
+                        let rest_after_colon = &item_rest[item_colon + 1..];
+                        let val_trimmed = rest_after_colon.trim();
+
+                        let trim_lead =
+                            stripped_comment.len() - stripped_comment.trim_start().len();
+                        let item_lead = item_rest.len() - item_rest.trim_start().len();
+                        let item_start = trim_lead + 1 + item_lead;
+                        let key_abs_start = line_start_byte + bom_bytes + item_start;
+                        let key_abs_end = line_start_byte + bom_bytes + trim_lead + 1 + item_colon;
+                        let key_range = idx.range_from_bytes(text, key_abs_start, key_abs_end);
+                        let lead_in_rest =
+                            rest_after_colon.len() - rest_after_colon.trim_start().len();
+                        let val_abs_start = key_abs_end + 1 + lead_in_rest;
+                        let val_abs_end = val_abs_start + val_trimmed.len();
+                        let value_range = idx.range_from_bytes(text, val_abs_start, val_abs_end);
+
+                        if !val_trimmed.is_empty() {
+                            let value = parse_yaml_scalar_or_inline_list(val_trimmed);
+                            let placeholders = extract_placeholders(&value, text, value_range, idx);
+                            let rk = normalize_relaxed_key(&full_key);
+                            if !seen_per_doc.insert(rk.clone()) {
+                                duplicate_keys.push((full_key.clone(), key_range, line_num as u32));
+                            }
+                            entries.push(ConfigEntry {
+                                key: full_key,
+                                relaxed_key: rk,
+                                value,
+                                raw_value: val_trimmed.to_owned(),
+                                doc_profile: None,
+                                key_range,
+                                value_range,
+                                line: line_num as u32,
+                                placeholders,
+                            });
+                        }
+                        continue;
+                    }
+                }
+
+                // Scalar list items retain the existing comma-separated effective value.
+                if let Some(last) = entries
+                    .iter_mut()
+                    .rev()
+                    .find(|e: &&mut ConfigEntry| e.key == prefix)
+                {
                     let clean = unquote_value(item_val);
                     if last.value.is_empty() {
                         last.value = clean;
@@ -345,7 +436,7 @@ fn parse_yaml_file(path: &str, text: &str, profile: Option<String>, idx: &LineIn
         let key_range = idx.range_from_bytes(text, key_abs_start, key_abs_end);
 
         stack.push((indent, key_segment.clone()));
-        let full_key = stack.iter().map(|(_, k)| k.as_str()).collect::<Vec<_>>().join(".");
+        let full_key = join_yaml_stack(&stack);
         let rest_after_colon = &stripped_comment[colon_pos + 1..];
         let val_trimmed = rest_after_colon.trim();
 
@@ -499,25 +590,16 @@ fn unquote_value(s: &str) -> String {
 }
 
 pub fn doc_profile_matches(doc_profile: Option<&str>, active_profile: Option<&str>) -> bool {
-    let Some(expr) = doc_profile else {
-        return true;
-    };
-    let active = active_profile.unwrap_or("default");
-    expr.split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .any(|part| {
-            if let Some(neg) = part.strip_prefix('!') {
-                neg != active
-            } else {
-                part == active
-            }
-        })
+    doc_profile.is_none_or(|expr| profile_expression_matches(expr, active_profile))
 }
 
 /// Resolves effective Spring Boot properties across base (`application.*`) and active profile (`application-<profile>.*`) files.
-pub fn resolve_effective_properties(files: &[&ConfigFile], active_profile: Option<&str>) -> Vec<EffectiveProperty> {
-    let mut sorted: Vec<(&ConfigFile, u8)> = Vec::new();
+pub fn resolve_effective_properties(
+    files: &[&ConfigFile],
+    active_profile: Option<&str>,
+) -> Vec<EffectiveProperty> {
+    let active = active_profiles(active_profile);
+    let mut sorted: Vec<(&ConfigFile, usize)> = Vec::new();
     for cf in files {
         let is_bootstrap = cf
             .path
@@ -526,22 +608,16 @@ pub fn resolve_effective_properties(files: &[&ConfigFile], active_profile: Optio
             .unwrap_or("")
             .to_ascii_lowercase()
             .starts_with("bootstrap");
-        let rank = match (&cf.profile, active_profile) {
-            (None, _) => {
-                if is_bootstrap {
-                    0
-                } else {
-                    1
-                }
+        let rank = match &cf.profile {
+            None => usize::from(!is_bootstrap),
+            Some(profile) => {
+                let Some(index) = active.iter().position(|active| profile.as_str() == *active)
+                else {
+                    continue;
+                };
+                // Later active profiles override earlier ones, matching Spring's ordered profile list.
+                2 + index * 2 + usize::from(!is_bootstrap)
             }
-            (Some(p), Some(act)) if p == act => {
-                if is_bootstrap {
-                    2
-                } else {
-                    3
-                }
-            }
-            _ => continue,
         };
         sorted.push((*cf, rank));
     }
@@ -550,7 +626,9 @@ pub fn resolve_effective_properties(files: &[&ConfigFile], active_profile: Optio
     let mut map: BTreeMap<String, EffectiveProperty> = BTreeMap::new();
     for (cf, _) in sorted {
         for entry in &cf.entries {
-            if entry.doc_profile.is_some() && !doc_profile_matches(entry.doc_profile.as_deref(), active_profile) {
+            if entry.doc_profile.is_some()
+                && !doc_profile_matches(entry.doc_profile.as_deref(), active_profile)
+            {
                 continue;
             }
             let source_profile = entry
@@ -561,7 +639,10 @@ pub fn resolve_effective_properties(files: &[&ConfigFile], active_profile: Optio
             let masked = mask_secret_value(&entry.key, &entry.value);
             if let Some(prev) = map.get_mut(&entry.relaxed_key) {
                 let mut history = std::mem::take(&mut prev.overridden_from);
-                history.push(format!("{} = {} ({})", prev.key, prev.masked_value, prev.source_profile));
+                history.push(format!(
+                    "{} = {} ({})",
+                    prev.key, prev.masked_value, prev.source_profile
+                ));
                 *prev = EffectiveProperty {
                     key: entry.key.clone(),
                     relaxed_key: entry.relaxed_key.clone(),
@@ -597,7 +678,10 @@ pub fn resolve_effective_properties(files: &[&ConfigFile], active_profile: Optio
 pub fn render_effective_for_diff(props: &[EffectiveProperty]) -> String {
     let mut lines = Vec::with_capacity(props.len());
     for p in props {
-        lines.push(format!("{}={}  # {}", p.key, p.masked_value, p.source_profile));
+        lines.push(format!(
+            "{}={}  # {}",
+            p.key, p.masked_value, p.source_profile
+        ));
     }
     lines.join("\n")
 }
@@ -628,7 +712,9 @@ fn parse_prop_path(key: &str) -> Result<Vec<PropPathSeg>, String> {
             let mut rest = &part[first_br..];
             while !rest.is_empty() {
                 let Some(inner_and_tail) = rest.strip_prefix('[') else {
-                    return Err(format!("Unsupported bracket syntax in property key '{key}'"));
+                    return Err(format!(
+                        "Unsupported bracket syntax in property key '{key}'"
+                    ));
                 };
                 let Some(close_idx) = inner_and_tail.find(']') else {
                     return Err(format!("Unclosed '[' in property key '{key}'"));
@@ -650,25 +736,36 @@ fn parse_prop_path(key: &str) -> Result<Vec<PropPathSeg>, String> {
     Ok(segs)
 }
 
-fn insert_prop_node(node: &mut PropNode, path: &[PropPathSeg], value: String, full_key: &str) -> Result<(), String> {
+fn insert_prop_node(
+    node: &mut PropNode,
+    path: &[PropPathSeg],
+    value: String,
+    full_key: &str,
+) -> Result<(), String> {
     if path.is_empty() {
         return match node {
             PropNode::Scalar(_) => {
                 *node = PropNode::Scalar(value);
                 Ok(())
             }
-            _ => Err(format!("Property key '{full_key}' conflicts with nested entries")),
+            _ => Err(format!(
+                "Property key '{full_key}' conflicts with nested entries"
+            )),
         };
     }
     match &path[0] {
         PropPathSeg::Key(k) => {
             let PropNode::Map(map) = node else {
-                return Err(format!("Property key '{full_key}' conflicts with a scalar or sequence"));
+                return Err(format!(
+                    "Property key '{full_key}' conflicts with a scalar or sequence"
+                ));
             };
             if path.len() == 1 {
                 if map.contains_key(k) {
                     if let Some(PropNode::Map(_) | PropNode::Seq(_)) = map.get(k) {
-                        return Err(format!("Property key '{full_key}' conflicts with nested entries"));
+                        return Err(format!(
+                            "Property key '{full_key}' conflicts with nested entries"
+                        ));
                     }
                 }
                 map.insert(k.clone(), PropNode::Scalar(value));
@@ -683,11 +780,15 @@ fn insert_prop_node(node: &mut PropNode, path: &[PropPathSeg], value: String, fu
         }
         PropPathSeg::Index(idx) => {
             let PropNode::Seq(seq) = node else {
-                return Err(format!("Property key '{full_key}' mixes sequence index with mapping or scalar"));
+                return Err(format!(
+                    "Property key '{full_key}' mixes sequence index with mapping or scalar"
+                ));
             };
             if path.len() == 1 {
                 if let Some(PropNode::Map(_) | PropNode::Seq(_)) = seq.get(idx) {
-                    return Err(format!("Property key '{full_key}' conflicts with nested entries"));
+                    return Err(format!(
+                        "Property key '{full_key}' conflicts with nested entries"
+                    ));
                 }
                 seq.insert(*idx, PropNode::Scalar(value));
                 Ok(())
@@ -704,12 +805,32 @@ fn insert_prop_node(node: &mut PropNode, path: &[PropPathSeg], value: String, fu
 
 fn format_yaml_key_strict(k: &str) -> String {
     let needs_quote = k.is_empty()
-        || k.starts_with(['-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"', '%', '@', '`', ' ', '\t'])
+        || k.starts_with([
+            '-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"', '%',
+            '@', '`', ' ', '\t',
+        ])
         || k.ends_with([' ', '\t'])
-        || k.chars().any(|c| matches!(c, ':' | '#' | '\n' | '\r' | '\t' | '\\' | '"') || (c as u32) < 0x20 || (c as u32) == 0x7f)
+        || k.chars().any(|c| {
+            matches!(c, ':' | '#' | '\n' | '\r' | '\t' | '\\' | '"')
+                || (c as u32) < 0x20
+                || (c as u32) == 0x7f
+        })
         || matches!(
             k,
-            "true" | "True" | "TRUE" | "false" | "False" | "FALSE" | "null" | "Null" | "NULL" | "~" | "yes" | "no" | "on" | "off"
+            "true"
+                | "True"
+                | "TRUE"
+                | "false"
+                | "False"
+                | "FALSE"
+                | "null"
+                | "Null"
+                | "NULL"
+                | "~"
+                | "yes"
+                | "no"
+                | "on"
+                | "off"
         )
         || k.parse::<f64>().is_ok();
     if needs_quote {
@@ -728,18 +849,41 @@ fn format_yaml_scalar(v: &str) -> String {
         return v.to_owned();
     }
     let needs_quote = v.is_empty()
-        || v.starts_with(['-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"', '%', '@', '`', ' ', '\t'])
+        || v.starts_with([
+            '-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"', '%',
+            '@', '`', ' ', '\t',
+        ])
         || v.ends_with([' ', '\t'])
         || v == "~"
         || matches!(
             v,
-            "null" | "Null" | "NULL" | "True" | "TRUE" | "False" | "FALSE" | "yes" | "Yes" | "YES" | "no" | "No" | "NO" | "on" | "On" | "ON" | "off" | "Off" | "OFF"
+            "null"
+                | "Null"
+                | "NULL"
+                | "True"
+                | "TRUE"
+                | "False"
+                | "FALSE"
+                | "yes"
+                | "Yes"
+                | "YES"
+                | "no"
+                | "No"
+                | "NO"
+                | "on"
+                | "On"
+                | "ON"
+                | "off"
+                | "Off"
+                | "OFF"
         )
         || v.contains(": ")
         || v.ends_with(':')
         || v.contains(" #")
         || v.contains("${")
-        || v.chars().any(|c| matches!(c, '\\' | '"' | '\n' | '\r' | '\t') || (c as u32) < 0x20 || (c as u32) == 0x7f)
+        || v.chars().any(|c| {
+            matches!(c, '\\' | '"' | '\n' | '\r' | '\t') || (c as u32) < 0x20 || (c as u32) == 0x7f
+        })
         || v.parse::<f64>().is_ok();
     if needs_quote {
         serde_json::to_string(v).unwrap_or_else(|_| format!("\"{v}\""))
@@ -799,7 +943,9 @@ fn emit_yaml_node(node: &PropNode, indent: usize, out: &mut String) -> Result<()
         PropNode::Seq(seq) => {
             for idx in 0..seq.len() {
                 if !seq.contains_key(&idx) {
-                    return Err(format!("Non-contiguous sequence index [{idx}] in .properties input"));
+                    return Err(format!(
+                        "Non-contiguous sequence index [{idx}] in .properties input"
+                    ));
                 }
             }
             for item in seq.values() {
@@ -974,16 +1120,24 @@ fn yaml_key_to_string(key: &YamlValue) -> Result<String, String> {
         YamlValue::String(s) => Ok(s.clone()),
         YamlValue::Bool(b) => Ok(b.to_string()),
         YamlValue::Number(n) => Ok(n.to_string()),
-        other => Err(format!("Unsupported non-scalar YAML mapping key: {other:?}")),
+        other => Err(format!(
+            "Unsupported non-scalar YAML mapping key: {other:?}"
+        )),
     }
 }
 
-fn flatten_yaml_value(prefix: &str, val: &YamlValue, rows: &mut Vec<(String, String)>) -> Result<(), String> {
+fn flatten_yaml_value(
+    prefix: &str,
+    val: &YamlValue,
+    rows: &mut Vec<(String, String)>,
+) -> Result<(), String> {
     match val {
         YamlValue::Mapping(map) => {
             if map.is_empty() {
                 if !prefix.is_empty() {
-                    rows.push((prefix.to_owned(), String::new()));
+                    return Err(format!(
+                        "Empty YAML mapping '{prefix}' cannot be represented losslessly in .properties"
+                    ));
                 }
                 return Ok(());
             }
@@ -1004,7 +1158,9 @@ fn flatten_yaml_value(prefix: &str, val: &YamlValue, rows: &mut Vec<(String, Str
         YamlValue::Sequence(seq) => {
             if seq.is_empty() {
                 if !prefix.is_empty() {
-                    rows.push((prefix.to_owned(), String::new()));
+                    return Err(format!(
+                        "Empty YAML sequence '{prefix}' cannot be represented losslessly in .properties"
+                    ));
                 }
                 return Ok(());
             }
@@ -1046,7 +1202,9 @@ pub fn yaml_to_properties(text: &str) -> Result<String, String> {
         doc.apply_merge()
             .map_err(|e| format!("Unsupported YAML merge key: {e}"))?;
         if !matches!(doc, YamlValue::Mapping(_)) {
-            return Err("Top-level YAML document must be a mapping to convert to .properties".to_owned());
+            return Err(
+                "Top-level YAML document must be a mapping to convert to .properties".to_owned(),
+            );
         }
         let mut rows = Vec::new();
         flatten_yaml_value("", &doc, &mut rows)?;
@@ -1122,6 +1280,84 @@ server:
     }
 
     #[test]
+    fn indexes_yaml_mapping_sequences_with_spring_indices() {
+        let yaml = "servers:\n  - host: api.example.test\n    port: 8080\n    tags:\n      - blue\n  - host: backup.example.test\n    port: 8081\n";
+        let cf = parse_config_file("/p/application.yml", yaml);
+        let get = |key: &str| cf.entries.iter().find(|entry| entry.key == key);
+        assert_eq!(get("servers[0].host").unwrap().value, "api.example.test");
+        assert_eq!(get("servers[0].port").unwrap().value, "8080");
+        assert_eq!(get("servers[0].host").unwrap().key_range.start.character, 4);
+        assert_eq!(get("servers[0].tags").unwrap().value, "blue");
+        assert_eq!(get("servers[1].host").unwrap().value, "backup.example.test");
+        assert_eq!(get("servers[1].port").unwrap().value, "8081");
+        assert_eq!(
+            yaml_to_properties(yaml).unwrap(),
+            "servers[0].host=api.example.test\nservers[0].port=8080\nservers[0].tags[0]=blue\nservers[1].host=backup.example.test\nservers[1].port=8081\n"
+        );
+
+        let multi_doc = parse_config_file(
+            "/p/application.yml",
+            "servers:\n  - host: first\n  - host: second\n---\nservers:\n  - host: third\n",
+        );
+        let indexed_hosts: Vec<&str> = multi_doc
+            .entries
+            .iter()
+            .filter(|entry| entry.key.starts_with("servers["))
+            .map(|entry| entry.key.as_str())
+            .collect();
+        assert_eq!(
+            indexed_hosts,
+            ["servers[0].host", "servers[1].host", "servers[0].host"]
+        );
+    }
+
+    #[test]
+    fn resolves_ordered_multiple_profiles_and_profile_expressions() {
+        let base = parse_config_file(
+            "/p/application.properties",
+            "server.port=8080\napp.name=base\n",
+        );
+        let dev = parse_config_file(
+            "/p/application-dev.properties",
+            "server.port=8081\napp.name=dev\n",
+        );
+        let test = parse_config_file("/p/application-test.properties", "server.port=8082\n");
+        let effective = resolve_effective_properties(&[&base, &dev, &test], Some("dev,test"));
+        assert_eq!(
+            effective
+                .iter()
+                .find(|p| p.relaxed_key == "server.port")
+                .unwrap()
+                .value,
+            "8082"
+        );
+        assert_eq!(
+            effective
+                .iter()
+                .find(|p| p.relaxed_key == "app.name")
+                .unwrap()
+                .value,
+            "dev"
+        );
+
+        let documents = parse_config_file(
+            "/p/application.yml",
+            "app:\n  name: base\n---\nspring:\n  config:\n    activate:\n      on-profile: dev & !test\napp:\n  name: dev-only\n",
+        );
+        assert!(doc_profile_matches(Some("dev & !test"), Some("dev,qa")));
+        assert!(!doc_profile_matches(Some("dev & !test"), Some("dev,test")));
+        let dev_only = resolve_effective_properties(&[&documents], Some("dev,qa"));
+        assert_eq!(
+            dev_only
+                .iter()
+                .find(|p| p.relaxed_key == "app.name")
+                .unwrap()
+                .value,
+            "dev-only"
+        );
+    }
+
+    #[test]
     fn converts_properties_and_yaml_bidirectionally() {
         let props = "server.port=8080\nspring.application.name=demo\n";
         let yaml = properties_to_yaml(props).unwrap();
@@ -1154,6 +1390,8 @@ server:
         assert!(yaml_to_properties("app: !custom foo\n").is_err());
         assert!(yaml_to_properties("a: [unclosed\n").is_err());
         assert!(yaml_to_properties("- only\n- list\n").is_err());
+        assert!(yaml_to_properties("app:\n  emptyMap: {}\n").is_err());
+        assert!(yaml_to_properties("app:\n  emptyList: []\n").is_err());
 
         // Path conflicts & sparse indices in .properties return Err
         assert!(properties_to_yaml("foo=bar\nfoo.baz=qux\n").is_err());

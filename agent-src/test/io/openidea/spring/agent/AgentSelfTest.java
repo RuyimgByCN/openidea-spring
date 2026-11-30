@@ -2,6 +2,13 @@ package io.openidea.spring.agent;
 
 import javax.management.MBeanServer;
 import javax.management.ObjectName;
+import javax.management.openmbean.CompositeData;
+import javax.management.openmbean.CompositeDataSupport;
+import javax.management.openmbean.CompositeType;
+import javax.management.openmbean.OpenType;
+import javax.management.openmbean.SimpleType;
+import javax.management.openmbean.TabularDataSupport;
+import javax.management.openmbean.TabularType;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -31,6 +38,17 @@ public final class AgentSelfTest {
 
     public interface MockEnvEndpointMBean {
         Map<String, Object> env();
+    }
+
+    public interface MockLoggersEndpointMBean {
+        void configureLogLevel(String loggerName, String configuredLevel);
+    }
+
+    public static final class MockLoggersEndpoint implements MockLoggersEndpointMBean {
+        @Override
+        public void configureLogLevel(String loggerName, String configuredLevel) {
+            throw new IllegalStateException("mock JMX failure");
+        }
     }
 
     public static final class MockEnvEndpoint implements MockEnvEndpointMBean {
@@ -74,18 +92,82 @@ public final class AgentSelfTest {
         assertFalse(SpringContextIntrospector.isSensitiveKey("server.port"), "server.port safe");
         assertEquals("postgresql://admin:******@localhost:5432/app",
                 SpringContextIntrospector.redactUrlCredentials("postgresql://admin:hunter2@localhost:5432/app"));
+        assertEquals("first=https://u:******@a/db second=jdbc:mysql://u:******@b/db",
+                SpringContextIntrospector.redactUrlCredentials(
+                        "first=https://u:p1@a/db second=jdbc:mysql://u:p2@b/db"));
+
+        Map<String, Object> nestedSecret = new LinkedHashMap<>();
+        nestedSecret.put("leaf", "nested-map-secret");
+        Map<String, Object> deeperSecret = new LinkedHashMap<>();
+        deeperSecret.put("leaf", "deep-map-secret");
+        nestedSecret.put("deeper", deeperSecret);
+        nestedSecret.put("array", new String[]{"nested-array-secret"});
+        Map<String, Object> redactionRoot = new LinkedHashMap<>();
+        redactionRoot.put("password", nestedSecret);
+        redactionRoot.put("safe", "visible");
+        Map<?, ?> redactedRoot = (Map<?, ?>) SpringContextIntrospector.maskSensitiveValue("root", redactionRoot);
+        assertEquals("visible", redactedRoot.get("safe"));
+        assertFullyMasked(redactedRoot.get("password"));
+
+        CompositeType entryType = new CompositeType("entry", "entry",
+                new String[]{"id", "name", "value"},
+                new String[]{"id", "name", "value"},
+                new OpenType<?>[]{SimpleType.STRING, SimpleType.STRING, SimpleType.STRING});
+        Map<String, Object> entryValues = new LinkedHashMap<>();
+        entryValues.put("id", "1");
+        entryValues.put("name", "spring.datasource.password");
+        entryValues.put("value", "composite-secret");
+        CompositeData entry = new CompositeDataSupport(entryType, entryValues);
+        Map<?, ?> hintedEntry = (Map<?, ?>) SpringContextIntrospector.maskSensitiveValue("entry", entry);
+        assertEquals("spring.datasource.password", hintedEntry.get("name"));
+        assertEquals("******", hintedEntry.get("value"));
+        assertFullyMasked(SpringContextIntrospector.maskSensitiveValue("credentials", entry));
+
+        TabularType entriesType = new TabularType("entries", "entries", entryType, new String[]{"id"});
+        TabularDataSupport entries = new TabularDataSupport(entriesType);
+        entries.put(entry);
+        Object hintedTable = SpringContextIntrospector.maskSensitiveValue("entries", entries);
+        Map<?, ?> hintedRow = (Map<?, ?>) ((java.util.List<?>) hintedTable).get(0);
+        assertEquals("spring.datasource.password", hintedRow.get("name"));
+        assertEquals("******", hintedRow.get("value"));
+        assertFullyMasked(SpringContextIntrospector.maskSensitiveValue("credentials", entries));
 
         // 3. Port range parsing
         int[] parsed = SpringProbeAgent.parsePortRange("ports=47400-47405");
         assertEquals(47400, parsed[0]);
         assertEquals(47405, parsed[1]);
 
+        String julLoggerName = "io.openidea.test.AgentSelfTest";
+        java.util.logging.Logger julLogger = java.util.logging.Logger.getLogger(julLoggerName);
+        java.util.logging.Level previousLevel = julLogger.getLevel();
+        try {
+            julLogger.setLevel(java.util.logging.Level.INFO);
+            Map<String, Object> invalidLevel = SpringContextIntrospector.setLoggerLevel(julLoggerName, "NOT_A_LEVEL");
+            assertEquals(false, invalidLevel.get("ok"));
+            assertContains(String.valueOf(invalidLevel.get("error")), "Invalid configuredLevel");
+            assertEquals(java.util.logging.Level.INFO, julLogger.getLevel());
+
+            Map<String, Object> resetLevel = SpringContextIntrospector.setLoggerLevel(julLoggerName, null);
+            assertEquals(true, resetLevel.get("ok"));
+            assertEquals("jul", resetLevel.get("source"));
+            assertEquals(null, julLogger.getLevel());
+        } finally {
+            julLogger.setLevel(previousLevel);
+        }
+
         // 4. Register mock MBeans
         MBeanServer mbs = ManagementFactory.getPlatformMBeanServer();
         ObjectName liveName = new ObjectName("openidea.spring:application=test");
         ObjectName envName = new ObjectName("org.springframework.boot:type=Endpoint,name=Env");
+        ObjectName loggersName = new ObjectName("org.springframework.boot:type=Endpoint,name=Loggers");
         mbs.registerMBean(new MockLiveBeans(), liveName);
         mbs.registerMBean(new MockEnvEndpoint(), envName);
+        mbs.registerMBean(new MockLoggersEndpoint(), loggersName);
+
+        Map<String, Object> julFallback = SpringContextIntrospector.setLoggerLevel(julLoggerName, "DEBUG");
+        assertEquals(true, julFallback.get("ok"));
+        assertEquals("jul", julFallback.get("source"));
+        assertTrue(julFallback.containsKey("jmxError"), "failed JMX invocation must be reported");
 
         // 5. Start loopback HTTP server & verify endpoints + security gates
         ProbeHttpServer server = ProbeHttpServer.start(47510, 47520);
@@ -132,10 +214,13 @@ public final class AgentSelfTest {
                     "{\"configuredLevel\":\"FINE\"}", "1");
             assertEquals(200, loggerOk.status);
             assertContains(loggerOk.body, "\"ok\":true");
+            assertContains(loggerOk.body, "\"source\":\"jul\"");
+            assertContains(loggerOk.body, "\"jmxError\":");
         } finally {
             server.stop();
             mbs.unregisterMBean(liveName);
             mbs.unregisterMBean(envName);
+            mbs.unregisterMBean(loggersName);
         }
         System.out.println("AgentSelfTest: ALL PASSED");
     }
@@ -196,6 +281,31 @@ public final class AgentSelfTest {
             baos.write(buf, 0, n);
         }
         return new String(baos.toByteArray(), StandardCharsets.UTF_8);
+    }
+
+    private static void assertFullyMasked(Object value) {
+        if (value == null) {
+            return;
+        }
+        if (value instanceof Map<?, ?>) {
+            for (Object child : ((Map<?, ?>) value).values()) {
+                assertFullyMasked(child);
+            }
+            return;
+        }
+        if (value instanceof Iterable<?>) {
+            for (Object child : (Iterable<?>) value) {
+                assertFullyMasked(child);
+            }
+            return;
+        }
+        if (value.getClass().isArray()) {
+            for (int i = 0; i < java.lang.reflect.Array.getLength(value); i++) {
+                assertFullyMasked(java.lang.reflect.Array.get(value, i));
+            }
+            return;
+        }
+        assertEquals("******", value);
     }
 
     private static void assertTrue(boolean cond, String msg) {

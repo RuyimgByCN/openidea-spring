@@ -36,11 +36,7 @@ impl LineIndex {
     pub fn pos_to_byte(&self, text: &str, pos: Position) -> usize {
         let line_idx = (pos.line as usize).min(self.starts.len().saturating_sub(1));
         let line_start = self.starts[line_idx];
-        let next_start = self
-            .starts
-            .get(line_idx + 1)
-            .copied()
-            .unwrap_or(text.len());
+        let next_start = self.starts.get(line_idx + 1).copied().unwrap_or(text.len());
         let line_end = text[line_start..next_start]
             .strip_suffix('\n')
             .map_or(next_start, |s| line_start + s.len());
@@ -99,6 +95,134 @@ pub fn clamp_char_boundary(text: &str, mut idx: usize) -> usize {
         idx -= 1;
     }
     idx
+}
+
+/// Returns whether `path` is the project root itself or a descendant of it.
+/// Both separators are accepted so cached Windows and Unix paths never mix sibling roots.
+pub fn path_within_root(root: &str, path: &str) -> bool {
+    fn normalized(value: &str) -> String {
+        let value = value.replace('\\', "/");
+        if value == "/" {
+            return value;
+        }
+        value.trim_end_matches('/').to_owned()
+    }
+
+    let root = normalized(root);
+    let path = normalized(path);
+    if root.is_empty() {
+        return false;
+    }
+    if root == "/" {
+        return path.starts_with('/');
+    }
+    path == root
+        || path
+            .strip_prefix(&root)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+pub fn paths_overlap(a: &str, b: &str) -> bool {
+    path_within_root(a, b) || path_within_root(b, a)
+}
+
+/// Splits the existing comma-separated profile setting without changing its storage format.
+pub fn active_profiles(raw: Option<&str>) -> Vec<&str> {
+    let mut profiles: Vec<&str> = raw
+        .unwrap_or("default")
+        .split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    if profiles.is_empty() {
+        profiles.push("default");
+    }
+    profiles
+}
+
+/// Evaluates Spring profile expressions (`!`, `&`, `|`, parentheses and comma-as-OR).
+pub fn profile_expression_matches(expression: &str, active_profile: Option<&str>) -> bool {
+    struct Parser<'a> {
+        input: &'a str,
+        offset: usize,
+        active: Vec<&'a str>,
+    }
+
+    impl<'a> Parser<'a> {
+        fn skip_ws(&mut self) {
+            self.offset = self.input[self.offset..]
+                .find(|c: char| !c.is_whitespace())
+                .map_or(self.input.len(), |rel| self.offset + rel);
+        }
+
+        fn consume(&mut self, token: char) -> bool {
+            self.skip_ws();
+            if self.input[self.offset..].starts_with(token) {
+                self.offset += token.len_utf8();
+                true
+            } else {
+                false
+            }
+        }
+
+        fn parse_or(&mut self) -> Option<bool> {
+            let mut value = self.parse_and()?;
+            loop {
+                self.skip_ws();
+                if !self.consume('|') && !self.consume(',') {
+                    break;
+                }
+                let rhs = self.parse_and()?;
+                value |= rhs;
+            }
+            Some(value)
+        }
+
+        fn parse_and(&mut self) -> Option<bool> {
+            let mut value = self.parse_unary()?;
+            while self.consume('&') {
+                let rhs = self.parse_unary()?;
+                value &= rhs;
+            }
+            Some(value)
+        }
+
+        fn parse_unary(&mut self) -> Option<bool> {
+            self.skip_ws();
+            if self.consume('!') {
+                return self.parse_unary().map(|value| !value);
+            }
+            if self.consume('(') {
+                let value = self.parse_or()?;
+                if !self.consume(')') {
+                    return None;
+                }
+                return Some(value);
+            }
+            self.skip_ws();
+            let start = self.offset;
+            for (rel, ch) in self.input[self.offset..].char_indices() {
+                if matches!(ch, '!' | '&' | '|' | ',' | '(' | ')') || ch.is_whitespace() {
+                    break;
+                }
+                self.offset = start + rel + ch.len_utf8();
+            }
+            if self.offset == start {
+                return None;
+            }
+            let name = &self.input[start..self.offset];
+            Some(self.active.contains(&name))
+        }
+    }
+
+    let mut parser = Parser {
+        input: expression.trim(),
+        offset: 0,
+        active: active_profiles(active_profile),
+    };
+    let value = parser.parse_or();
+    parser.skip_ws();
+    value.is_some_and(|matched| matched && parser.offset == parser.input.len())
 }
 
 pub fn position_contains(range: Range, pos: Position) -> bool {
@@ -316,27 +440,37 @@ pub fn is_sensitive_key(key: &str) -> bool {
 }
 
 pub fn redact_url_credentials(text: &str) -> String {
-    let Some(scheme_idx) = text.find("://") else {
-        return text.to_owned();
-    };
-    let after = scheme_idx + 3;
-    let rest = &text[after..];
-    let Some(at_rel) = rest.find('@') else {
-        return text.to_owned();
-    };
-    let slash_rel = rest.find('/');
-    if slash_rel.is_some_and(|s| at_rel > s) {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut found = false;
+
+    while let Some(scheme_rel) = text[cursor..].find("://") {
+        let scheme_idx = cursor + scheme_rel;
+        let authority_start = scheme_idx + 3;
+        let authority_end = text[authority_start..]
+            .find(|c: char| c == '/' || c.is_whitespace() || matches!(c, '\'' | '"' | '<' | '>'))
+            .map_or(text.len(), |rel| authority_start + rel);
+        let authority = &text[authority_start..authority_end];
+        out.push_str(&text[cursor..authority_start]);
+
+        if let Some(at) = authority.rfind('@')
+            && let Some(colon) = authority[..at].find(':')
+        {
+            found = true;
+            out.push_str(&authority[..=colon]);
+            out.push_str("******");
+            out.push_str(&authority[at..]);
+        } else {
+            out.push_str(authority);
+        }
+        cursor = authority_end;
+    }
+
+    if !found {
         return text.to_owned();
     }
-    let authority = &rest[..at_rel];
-    if let Some(colon_rel) = authority.find(':') {
-        let mut out = String::with_capacity(text.len());
-        out.push_str(&text[..after + colon_rel + 1]);
-        out.push_str("******");
-        out.push_str(&text[after + at_rel..]);
-        return out;
-    }
-    text.to_owned()
+    out.push_str(&text[cursor..]);
+    out
 }
 
 pub fn mask_secret_value(key: &str, value: &str) -> String {
@@ -349,7 +483,10 @@ pub fn mask_secret_value(key: &str, value: &str) -> String {
 
 pub fn simple_type_name(raw: &str) -> String {
     let no_generics = raw.split('<').next().unwrap_or(raw).trim();
-    let no_array = no_generics.trim_end_matches("[]").trim_end_matches("...").trim();
+    let no_array = no_generics
+        .trim_end_matches("[]")
+        .trim_end_matches("...")
+        .trim();
     let base = no_array.rsplit('.').next().unwrap_or(no_array).trim();
     base.trim_end_matches('?').to_owned()
 }
@@ -368,7 +505,10 @@ pub fn unwrap_container_type(raw: &str) -> (String, bool) {
         if let Some(rest) = trimmed.strip_prefix(wrapper)
             && let Some(inner) = rest.strip_suffix('>')
         {
-            return (simple_type_name(inner), wrapper == "Optional<" || wrapper == "ObjectProvider<");
+            return (
+                simple_type_name(inner),
+                wrapper == "Optional<" || wrapper == "ObjectProvider<",
+            );
         }
     }
     if let Some(rest) = trimmed.strip_prefix("Map<")
@@ -426,8 +566,40 @@ mod tests {
             "${DB_PASS:}"
         );
         assert_eq!(
-            mask_secret_value("spring.datasource.url", "postgresql://user:pass123@db:5432/prod"),
+            mask_secret_value(
+                "spring.datasource.url",
+                "postgresql://user:pass123@db:5432/prod"
+            ),
             "postgresql://user:******@db:5432/prod"
         );
+        assert_eq!(
+            redact_url_credentials("first=https://u:p1@a/db second=jdbc:mysql://u:p2@b/db"),
+            "first=https://u:******@a/db second=jdbc:mysql://u:******@b/db"
+        );
+    }
+
+    #[test]
+    fn project_paths_respect_separator_boundaries() {
+        assert!(path_within_root("/p", "/p"));
+        assert!(path_within_root("/p/", "/p/nested/File.java"));
+        assert!(!path_within_root("/p", "/p2/File.java"));
+        assert!(path_within_root("C:\\work\\p", "C:/work/p/src/File.java"));
+        assert!(!path_within_root("C:\\work\\p", "C:/work/p2/File.java"));
+        assert!(paths_overlap("/p/nested", "/p"));
+    }
+
+    #[test]
+    fn evaluates_multiple_profiles_and_spring_expressions() {
+        assert!(profile_expression_matches("dev", Some("dev,test")));
+        assert!(profile_expression_matches("!prod", Some("dev,test")));
+        assert!(profile_expression_matches("prod | dev", Some("dev")));
+        assert!(profile_expression_matches("dev & !test", Some("dev,qa")));
+        assert!(!profile_expression_matches("dev & !test", Some("dev,test")));
+        assert!(profile_expression_matches(
+            "(prod | dev) & !test",
+            Some("dev,qa")
+        ));
+        assert!(profile_expression_matches("dev,prod", Some("prod")));
+        assert!(!profile_expression_matches("dev &", Some("dev")));
     }
 }

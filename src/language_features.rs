@@ -1,4 +1,4 @@
-use crate::index::{ProjectCache, resolve_injection};
+use crate::index::{BeanLookupIndex, ProjectCache};
 use crate::model::{EndpointKind, SpringProjectModel};
 use crate::text_util::position_contains;
 use openidea_plugin::file_actions::{FileAction, FileOperation};
@@ -15,14 +15,17 @@ pub fn implementation(
     let Some(facts) = model.files.get(&doc.path) else {
         return Vec::new();
     };
-    for inj in &facts.injections {
-        if position_contains(inj.range, at) || position_contains(inj.type_range, at) {
-            let (_, targets) = resolve_injection(model, inj, active_profile);
-            return targets
-                .into_iter()
-                .map(|t| SpringProjectModel::to_location(&t.file, t.range))
-                .collect();
-        }
+    if let Some(inj) = facts
+        .injections
+        .iter()
+        .find(|inj| position_contains(inj.range, at) || position_contains(inj.type_range, at))
+    {
+        let bean_idx = BeanLookupIndex::build(model, active_profile);
+        let (_, targets) = bean_idx.resolve(inj);
+        return targets
+            .into_iter()
+            .map(|t| SpringProjectModel::to_location(&t.file, t.range))
+            .collect();
     }
     Vec::new()
 }

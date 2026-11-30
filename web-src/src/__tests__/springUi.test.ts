@@ -1,7 +1,28 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { BridgeClient, filterEndpoints, layoutBeanGraph } from "../bridge";
 import { getStrings } from "../i18n";
-import { DEMO_SNAPSHOT, type BeanGraphEdge, type BeanItem } from "../types";
+import { DEMO_SNAPSHOT, type BeanGraphEdge, type BeanItem, type InitPayload } from "../types";
+
+function createHostedClient(postMessage?: (raw: string) => void) {
+  const sent: string[] = [];
+  let incoming: ((raw: string) => void) | null = null;
+  const client = new BridgeClient({
+    postMessage: postMessage ?? ((raw) => sent.push(raw)),
+    onMessage: (fn) => {
+      incoming = fn;
+    },
+  });
+  return {
+    client,
+    sent,
+    emit: (msg: unknown) => incoming!(JSON.stringify(msg)),
+    emitRaw: (raw: string) => incoming!(raw),
+  };
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 describe("Spring WebView BridgeClient & helpers", () => {
   it("completes ready -> init handshake and rpc roundtrip", async () => {
@@ -46,6 +67,119 @@ describe("Spring WebView BridgeClient & helpers", () => {
       }),
     );
     await expect(rpcPromise).resolves.toEqual({ valid: true });
+  });
+
+  it("rejects hosted init timeout without resolving demo data and cleans its timer", async () => {
+    vi.useFakeTimers();
+    const { client } = createHostedClient();
+
+    const initPromise = client.requestInit(1000);
+    const rejection = expect(initPromise).rejects.toThrow("Init timeout");
+    await vi.advanceTimersByTimeAsync(1000);
+
+    await rejection;
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("delivers a real init that arrives after the request timeout", async () => {
+    vi.useFakeTimers();
+    const { client, emit } = createHostedClient();
+    const received: InitPayload[] = [];
+    client.onPush((msg) => {
+      if (msg.op === "init") received.push(msg as unknown as InitPayload);
+    });
+
+    const initPromise = client.requestInit(1000);
+    const rejection = expect(initPromise).rejects.toThrow("Init timeout");
+    await vi.advanceTimersByTimeAsync(1000);
+    await rejection;
+
+    const lateSnapshot = { ...DEMO_SNAPSHOT, projectRoot: "/real/project", beans: [] };
+    emit({ op: "init", locale: "zh-CN", pending: null, snapshot: lateSnapshot });
+
+    expect(received).toHaveLength(1);
+    expect(received[0].snapshot.projectRoot).toBe("/real/project");
+    expect(received[0].locale).toBe("zh-CN");
+  });
+
+  it("keeps demo data in standalone preview only", async () => {
+    const client = new BridgeClient(null);
+
+    await expect(client.requestInit(0)).resolves.toEqual({
+      op: "init",
+      locale: "en",
+      pending: null,
+      snapshot: DEMO_SNAPSHOT,
+    });
+    expect(client.isHosted).toBe(false);
+  });
+
+  it("cleans a failed postMessage request without affecting another RPC", async () => {
+    vi.useFakeTimers();
+    const sent: string[] = [];
+    const { client, emit } = createHostedClient((raw) => {
+      const msg = JSON.parse(raw) as { method?: string };
+      if (msg.method === "explode") throw new Error("post failed");
+      sent.push(raw);
+    });
+
+    const failed = client.rpc("explode", {}, 1000);
+    const rejection = expect(failed).rejects.toThrow("post failed");
+    const healthy = client.rpc("healthy", {}, 1000);
+    await rejection;
+    expect(vi.getTimerCount()).toBe(1);
+
+    const request = JSON.parse(sent[0]) as { id: number };
+    emit({ op: "rpc-result", id: request.id, ok: true, data: "ok" });
+    await expect(healthy).resolves.toBe("ok");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("cleans init listeners and timers when posting ready fails", async () => {
+    vi.useFakeTimers();
+    const { client } = createHostedClient(() => {
+      throw new Error("ready failed");
+    });
+
+    await expect(client.requestInit(1000)).rejects.toThrow("ready failed");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("ignores late RPC results after timeout and preserves other requests", async () => {
+    vi.useFakeTimers();
+    const { client, sent, emit } = createHostedClient();
+    const timedOut = client.rpc("slow", {}, 50);
+    const rejection = expect(timedOut).rejects.toThrow("RPC timeout: slow");
+    const healthy = client.rpc("healthy", {}, 1000);
+
+    await vi.advanceTimersByTimeAsync(50);
+    await rejection;
+    const [slowRequest, healthyRequest] = sent.map((raw) => JSON.parse(raw) as { id: number });
+    emit({ op: "rpc-result", id: slowRequest.id, ok: true, data: "too late" });
+    expect(vi.getTimerCount()).toBe(1);
+
+    emit({ op: "rpc-result", id: healthyRequest.id, ok: true, data: "ok" });
+    await expect(healthy).resolves.toBe("ok");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("cleans serialization failures and ignores malformed incoming JSON", async () => {
+    vi.useFakeTimers();
+    const { client, sent, emit, emitRaw } = createHostedClient();
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+
+    const invalid = client.rpc("invalid", cyclic, 1000);
+    const rejection = expect(invalid).rejects.toThrow();
+    const healthy = client.rpc("healthy", {}, 1000);
+    await rejection;
+    expect(vi.getTimerCount()).toBe(1);
+
+    emitRaw("{not-json");
+    const request = JSON.parse(sent[0]) as { id: number };
+    emit({ op: "rpc-result", id: request.id, ok: true, data: "ok" });
+    await expect(healthy).resolves.toBe("ok");
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("computes layered DAG coordinates and flags circular dependency nodes", () => {
