@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BridgeClient, filterEndpoints, layoutBeanGraph } from "../bridge";
 import { getStrings } from "../i18n";
@@ -215,5 +217,18 @@ describe("Spring WebView BridgeClient & helpers", () => {
   it("returns bilingual UI strings for EN and zh-CN", () => {
     expect(getStrings("en").tabs.beans).toBe("Beans & Graph");
     expect(getStrings("zh-CN").tabs.beans).toBe("Bean 与依赖图");
+  });
+
+  it("reserves host corner-inset in header CSS and docks Spring view at left-bottom by default", () => {
+    const css = readFileSync(path.resolve(import.meta.dirname, "../styles.css"), "utf8");
+    const headerBlock = css.match(/\.sp-header\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(headerBlock).toContain("--openidea-corner-inset-width");
+    expect(headerBlock).toContain("--openidea-corner-inset-height");
+    expect(headerBlock).toContain("flex-wrap: wrap");
+
+    const manifest = readFileSync(path.resolve(import.meta.dirname, "../../../plugin.toml"), "utf8");
+    const springViewBlock = manifest.match(/\[\[contributes\.views\]\]\s*id\s*=\s*"spring"[\s\S]*?(?=\[\[|$)/)?.[0] ?? "";
+    expect(springViewBlock).toContain('location = "left"');
+    expect(springViewBlock).toContain("secondary = true");
   });
 });

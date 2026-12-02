@@ -70,10 +70,12 @@ body,
 
 .sp-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 7px 10px;
+  gap: 6px 8px;
+  min-height: max(34px, var(--openidea-corner-inset-height, 0px));
+  padding: 5px calc(var(--openidea-corner-inset-width, 0px) + 10px) 5px 10px;
   border-bottom: 1px solid var(--sp-border);
   background: var(--sp-bg-elevated);
   flex-shrink: 0;
@@ -84,6 +86,7 @@ body,
   align-items: center;
   gap: 7px;
   min-width: 0;
+  flex: 1 1 auto;
 }
 
 .sp-leaf {
@@ -104,6 +107,8 @@ body,
   font-weight: 600;
   color: var(--sp-fg-strong);
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .sp-project-pill {
@@ -116,9 +121,18 @@ body,
 
 .sp-header-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.sp-header-actions .sp-chip {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .sp-tabs {
