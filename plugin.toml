@@ -1,12 +1,12 @@
 id = "ruyimg.spring"
 name = "Spring & Spring Boot"
-version = "0.2.2"
+version = "0.2.3"
 description = "IntelliJ IDEA-aligned Spring & Spring Boot developer suite for OpenIDEA (zero duplication of built-in IDE Spring features): Bean DI index & interactive Dependency Graph, Core/Web/Data/Config/SpEL/Cron inspections & quick fixes, Constructor Injection refactoring, Spring Boot Config completion/hover/profile diff/YAML↔Properties converter, WebFlux & @HttpExchange endpoints, Spring Data JPA derived query engine & @Query SQL injection, 6-field Cron explainer, Services tool window, Actuator monitor, optional pure-Java Runtime Probe Agent, Console log highlighting, Datasource sync, and Spring templates."
 description-file = "DESCRIPTION.md"
 authors = ["ruyimg"]
 homepage = "https://github.com/RuyimgByCN/openidea-spring"
 license = "Apache-2.0"
-change-notes = "0.2.2 — Rebuilt against released OpenIDEA v0.1.57 (Plugin API 1.20) for marketplace compatibility; includes all 0.2.1 fixes (non-Spring YAML/Properties panic fix, 100k-file two-tier indexing, cached metadata & effective properties, focused graph subsetting & paginated WebView lists)."
+change-notes = "0.2.3 — Prevented Generate Spring Data JPA Entity & Repository from overwriting existing entity/repository files (pre-checking both destinations, refusing collisions with a read-only preview tab, and reporting partial write errors instead of claiming success) and documented project.write & database.schema in README. Keeps OpenIDEA API 1.20 compatibility and all 0.2.1 performance/stability fixes."
 change-notes-file = "CHANGELOG.md"
 categories = ["frameworks", "tools"]
 icon = "icons/spring.svg"

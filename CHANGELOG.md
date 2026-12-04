@@ -1,3 +1,9 @@
+## 0.2.3 (OpenIDEA API 1.20)
+
+- Fixed `generate-jpa-entity` (`Generate Spring Data JPA Entity & Repository`) to check both target paths (`entity` and `repository`) before writing, refusing overwrites onto existing user source files and opening a read-only preview tab instead, and explicitly reporting second-file write failures instead of claiming success.
+- Added public-entry regression tests for existing entity preservation, existing repository preservation, and denied `project.write` read-only preview fallback.
+- Documented `project.write` (High risk) and `database.schema` usage, trigger, target paths, collision handling, and permission-denied behavior in `README.md`.
+
 ## 0.2.2 (OpenIDEA API 1.20)
 
 - Rebuilt and re-signed against released OpenIDEA `v0.1.57` (`engines.openidea = "^1.20"`) for marketplace compatibility while retaining all `0.2.1` stability fixes and large-workspace optimizations.

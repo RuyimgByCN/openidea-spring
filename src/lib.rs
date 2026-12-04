@@ -473,23 +473,92 @@ impl SpringPlugin {
                 return Err(err);
             }
         };
-        let default_pkg = self
+        let raw_pkg = self
             .cache
             .projects
             .get(&root)
             .and_then(|m| m.all_beans().first().map(|b| b.package.clone()))
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "com.example.demo".to_owned());
+            .unwrap_or_default();
+        let trimmed_pkg = raw_pkg.trim();
+        let valid_pkg = !trimmed_pkg.is_empty()
+            && trimmed_pkg.split('.').all(|seg| {
+                let mut chars = seg.chars();
+                chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+            });
+        let default_pkg = if valid_pkg {
+            trimmed_pkg.to_owned()
+        } else {
+            "com.example.demo".to_owned()
+        };
 
         let (entity_name, entity_java, repo_name, repo_java) =
             generate_jpa_entity_and_repo(&default_pkg, &table_ref.table, &schema);
         let base_pkg_dir = default_pkg.replace('.', "/");
         let entity_path = format!("src/main/java/{base_pkg_dir}/entity/{entity_name}.java");
         let repo_path = format!("src/main/java/{base_pkg_dir}/repository/{repo_name}.java");
+        let preview_content = format!("// {entity_path}\n{entity_java}\n\n// {repo_path}\n{repo_java}");
+        let open_preview = || {
+            let _ = host::open_content_tab(&ContentTab {
+                key: format!("jpa-{}", table_ref.table),
+                title: format!("{entity_name}.java"),
+                file_name: Some(format!("{entity_name}.java")),
+                language: Some("java".to_owned()),
+                content: preview_content.clone(),
+                read_only: true,
+                actions: Vec::new(),
+            });
+        };
+
+        // Check both destinations (relative and root-qualified) before mutating either file
+        // so existing user code is never overwritten.
+        let abs_root = root.trim_end_matches('/');
+        let path_exists = |rel: &str| -> Result<bool, Error> {
+            if project.exists(rel)? {
+                return Ok(true);
+            }
+            if !abs_root.is_empty() {
+                return project.exists(&format!("{abs_root}/{rel}"));
+            }
+            Ok(false)
+        };
+        let mut existing = Vec::new();
+        if path_exists(&entity_path)? {
+            existing.push(entity_path.as_str());
+        }
+        if path_exists(&repo_path)? {
+            existing.push(repo_path.as_str());
+        }
+        if !existing.is_empty() {
+            open_preview();
+            let joined = existing.join(", ");
+            let msg = if zh {
+                format!("目标文件已存在，已拒绝覆盖（已在只读预览标签页打开生成代码）：{joined}")
+            } else {
+                format!(
+                    "Refused to overwrite existing file(s): {joined}. Opened generated code in a read-only preview tab instead."
+                )
+            };
+            host::notify(NotificationLevel::Warning, "Spring Data JPA", &msg);
+            return Err(Error::Failed(msg));
+        }
 
         match project.write_file(&entity_path, &entity_java) {
             Ok(()) => {
-                let _ = project.write_file(&repo_path, &repo_java);
+                if let Err(err) = project.write_file(&repo_path, &repo_java) {
+                    open_preview();
+                    let msg = if zh {
+                        format!(
+                            "已创建 `{entity_path}`，但写入 `{repo_path}` 失败：{err}（已在只读预览标签页打开完整生成代码）"
+                        )
+                    } else {
+                        format!(
+                            "Created `{entity_path}`, but writing `{repo_path}` failed: {err}. Opened generated code in a read-only preview tab."
+                        )
+                    };
+                    host::notify(NotificationLevel::Error, "Spring Data JPA", &msg);
+                    return Err(err);
+                }
                 let _ = host::open_location(&format!("{root}/{entity_path}"), 0, 0);
                 host::notify(
                     NotificationLevel::Info,
@@ -503,15 +572,7 @@ impl SpringPlugin {
                 Ok(Some(entity_path))
             }
             Err(Error::Denied(_)) => {
-                let _ = host::open_content_tab(&ContentTab {
-                    key: format!("jpa-{}", table_ref.table),
-                    title: format!("{entity_name}.java"),
-                    file_name: Some(format!("{entity_name}.java")),
-                    language: Some("java".to_owned()),
-                    content: format!("// {entity_path}\n{entity_java}\n\n// {repo_path}\n{repo_java}"),
-                    read_only: true,
-                    actions: Vec::new(),
-                });
+                open_preview();
                 let _ = host::notify_with_actions(
                     NotificationLevel::Warning,
                     "Spring Data JPA",
@@ -2610,11 +2671,11 @@ fn _keep_unused_imports(_: BTreeSet<String>) {}
 // `editor-providers` metadata before `completion-list-exports` during linking.
 register_plugin!(
     SpringPlugin,
-    providers,
     views,
     details,
     indexing,
     hover,
+    providers,
     inlay_hints,
     diagnostics,
     endpoints,
@@ -3503,5 +3564,165 @@ public interface RemoteClient {
             Position::new(1, 3),
         );
         assert!(cfg_hover.is_some());
+    }
+
+    fn sample_customer_orders_schema(mock: &MockHost) -> DatabaseTableRef {
+        let tbl = DatabaseTableRef {
+            source_id: "pg-main".into(),
+            catalog: None,
+            schema: "public".into(),
+            table: "customer_orders".into(),
+        };
+        mock.set_database_table_schema(
+            "/project",
+            &tbl,
+            openidea_plugin::DatabaseTableSchema {
+                comment: Some("Orders".into()),
+                columns: vec![openidea_plugin::DatabaseColumn {
+                    name: "id".into(),
+                    data_type: "BIGINT".into(),
+                    nullable: false,
+                    default_value: None,
+                    primary_key: true,
+                    comment: None,
+                }],
+                indexes: Vec::new(),
+                foreign_keys: Vec::new(),
+            },
+        );
+        tbl
+    }
+
+    #[test]
+    fn generate_jpa_entity_refuses_existing_entity_without_modifying_files() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "database.schema",
+            "editor.read",
+            "events",
+            "storage",
+        ]);
+        seed_project(&mock);
+        let custom_entity =
+            "package com.example.demo.entity;\n\npublic class CustomerOrders { public String customMethod() { return \"keep\"; } }\n";
+        mock.add_file(
+            "/project/src/main/java/com/example/demo/entity/CustomerOrders.java",
+            custom_entity,
+        );
+        let tbl = sample_customer_orders_schema(&mock);
+
+        let mut plugin = SpringPlugin::default();
+        plugin.activate(&mock.context("ruyimg.spring")).unwrap();
+        let inv = mock.invocation();
+
+        let err = plugin
+            .run_command("generate-jpa-entity", &inv, Some(&serde_json::to_string(&tbl).unwrap()))
+            .unwrap_err();
+        assert!(err.to_string().contains("CustomerOrders.java"), "{err}");
+
+        let proj = host::project_of("/project").unwrap();
+        assert_eq!(
+            proj.read_file("/project/src/main/java/com/example/demo/entity/CustomerOrders.java")
+                .unwrap(),
+            custom_entity
+        );
+        assert!(
+            !proj
+                .exists("src/main/java/com/example/demo/repository/CustomerOrdersRepository.java")
+                .unwrap()
+                && !proj
+                    .exists("/project/src/main/java/com/example/demo/repository/CustomerOrdersRepository.java")
+                    .unwrap()
+        );
+        let notes = mock.notifications();
+        assert!(notes.iter().any(|n| n.level == NotificationLevel::Warning));
+        assert!(!notes.iter().any(|n| n.level == NotificationLevel::Info));
+    }
+
+    #[test]
+    fn generate_jpa_entity_refuses_existing_repository_without_modifying_files() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "database.schema",
+            "editor.read",
+            "events",
+            "storage",
+        ]);
+        seed_project(&mock);
+        let custom_repo =
+            "package com.example.demo.repository;\n\npublic interface CustomerOrdersRepository { Object findCustom(); }\n";
+        mock.add_file(
+            "/project/src/main/java/com/example/demo/repository/CustomerOrdersRepository.java",
+            custom_repo,
+        );
+        let tbl = sample_customer_orders_schema(&mock);
+
+        let mut plugin = SpringPlugin::default();
+        plugin.activate(&mock.context("ruyimg.spring")).unwrap();
+        let inv = mock.invocation();
+
+        let err = plugin
+            .run_command("generate-jpa-entity", &inv, Some(&serde_json::to_string(&tbl).unwrap()))
+            .unwrap_err();
+        assert!(err.to_string().contains("CustomerOrdersRepository.java"), "{err}");
+
+        let proj = host::project_of("/project").unwrap();
+        assert_eq!(
+            proj.read_file("/project/src/main/java/com/example/demo/repository/CustomerOrdersRepository.java")
+                .unwrap(),
+            custom_repo
+        );
+        assert!(
+            !proj
+                .exists("src/main/java/com/example/demo/entity/CustomerOrders.java")
+                .unwrap()
+                && !proj
+                    .exists("/project/src/main/java/com/example/demo/entity/CustomerOrders.java")
+                    .unwrap()
+        );
+        let notes = mock.notifications();
+        assert!(notes.iter().any(|n| n.level == NotificationLevel::Warning));
+        assert!(!notes.iter().any(|n| n.level == NotificationLevel::Info));
+    }
+
+    #[test]
+    fn generate_jpa_entity_opens_preview_when_project_write_denied() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "database.schema",
+            "editor.read",
+            "events",
+            "storage",
+        ]);
+        seed_project(&mock);
+        let tbl = sample_customer_orders_schema(&mock);
+
+        let mut plugin = SpringPlugin::default();
+        plugin.activate(&mock.context("ruyimg.spring")).unwrap();
+        let inv = mock.invocation();
+
+        let res = plugin
+            .run_command("generate-jpa-entity", &inv, Some(&serde_json::to_string(&tbl).unwrap()))
+            .unwrap();
+        assert_eq!(res.as_deref(), Some("CustomerOrders"));
+
+        let proj = host::project_of("/project").unwrap();
+        assert!(
+            !proj
+                .exists("src/main/java/com/example/demo/entity/CustomerOrders.java")
+                .unwrap()
+        );
+        assert!(
+            !proj
+                .exists("src/main/java/com/example/demo/repository/CustomerOrdersRepository.java")
+                .unwrap()
+        );
+        let action_notes = mock.notifications_with_actions();
+        assert!(action_notes.iter().any(|a| {
+            a.notification.level == NotificationLevel::Warning
+                && a.actions.iter().any(|btn| btn.command == "open-permissions")
+        }));
     }
 }
