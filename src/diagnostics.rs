@@ -1,8 +1,7 @@
 use crate::boot_metadata::{MetadataIndex, validate_property_value};
-use crate::data_jpa::{parse_derived_query, validate_repository_method};
+use crate::data_jpa::{parse_derived_query, validate_repository_method_indexed};
 use crate::index::{BeanLookupIndex, ProjectCache};
-use crate::model::{EndpointKind, WiringStatus};
-use crate::parser_config::resolve_effective_properties;
+use crate::model::{EndpointKind, EntityDef, WiringStatus};
 use crate::spel_cron::{parse_and_explain_cron, validate_spel};
 use openidea_plugin::diagnostics::{Diagnostic, Document};
 use openidea_plugin::{RelatedInformation, Severity};
@@ -19,14 +18,18 @@ pub fn compute_diagnostics(
     if !diagnostics_enabled {
         return Vec::new();
     }
-    let model = cache.model_for_doc_with_graph(&doc.path, &doc.language, &doc.text, active_profile);
+    let Some(model) =
+        cache.model_for_doc_with_graph(&doc.path, &doc.language, &doc.text, active_profile)
+    else {
+        return Vec::new();
+    };
     let Some(facts) = model.files.get(&doc.path) else {
         return Vec::new();
     };
     let mut diags = Vec::new();
 
     // 1. Core DI checks
-    let project_has_multiple_files = model.files.len() > 1;
+    let project_has_multiple_files = model.file_hashes.len() > 1 || model.files.len() > 1;
     let bean_idx = if !facts.injections.is_empty() || !facts.beans.is_empty() {
         Some(BeanLookupIndex::build(model, active_profile))
     } else {
@@ -53,7 +56,10 @@ pub fn compute_diagnostics(
             let (status, targets) = bidx.resolve(inj);
             match status {
                 WiringStatus::Missing
-                    if project_has_multiple_files && !is_framework_type(&inj.target_type) =>
+                    if model.scanned
+                        && !model.scan_partial
+                        && project_has_multiple_files
+                        && !is_framework_type(&inj.target_type) =>
                 {
                     let mut d = Diagnostic::new(
                         inj.type_range,
@@ -252,10 +258,10 @@ pub fn compute_diagnostics(
 
     // 3. Spring Boot Configuration diagnostics
     if let Some(cf) = &facts.config_file {
-        let cp_classes = model.all_config_prop_classes();
-        let meta_idx = MetadataIndex::build(&model.custom_metadata, &cp_classes);
-        let eff = resolve_effective_properties(&model.all_config_files(), active_profile);
-        let defined_keys: BTreeSet<String> = eff.iter().map(|p| p.relaxed_key.clone()).collect();
+        let meta_idx = model.metadata_index();
+        let eff = model.effective_properties(active_profile);
+        let defined_keys: BTreeSet<&str> = eff.iter().map(|p| p.relaxed_key.as_str()).collect();
+        let mut fuzzy_budget = 25usize;
 
         for (dup_key, dup_range, _) in &cf.duplicate_keys {
             let mut d = Diagnostic::new(
@@ -297,10 +303,15 @@ pub fn compute_diagnostics(
                 && !entry.key.starts_with("app.")
                 && !entry.key.starts_with("custom.")
             {
-                let sug = meta_idx
-                    .suggest_similar(&entry.key)
-                    .map(|m| format!(" Did you mean `{}`?", m.name))
-                    .unwrap_or_default();
+                let sug = if fuzzy_budget > 0 {
+                    fuzzy_budget -= 1;
+                    meta_idx
+                        .suggest_similar(&entry.key)
+                        .map(|m| format!(" Did you mean `{}`?", m.name))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 let mut d = Diagnostic::new(
                     entry.key_range,
                     Severity::Hint,
@@ -317,7 +328,7 @@ pub fn compute_diagnostics(
             for ph in &entry.placeholders {
                 let rk = crate::text_util::normalize_relaxed_key(&ph.key);
                 if ph.default_value.is_none()
-                    && !defined_keys.contains(&rk)
+                    && !defined_keys.contains(rk.as_str())
                     && !is_common_env_var(&ph.key)
                 {
                     let mut d = Diagnostic::new(
@@ -334,32 +345,38 @@ pub fn compute_diagnostics(
     }
 
     // 4. Spring Data JPA / @Query diagnostics
-    let entities = model.all_entities();
-    for repo in &facts.repositories {
-        for m in &repo.methods {
-            let errs = validate_repository_method(repo, m, &entities);
-            for err in errs {
-                let mut d =
-                    Diagnostic::new(m.name_range, Severity::Warning, err).code("SPRING_DATA_QUERY");
-                d.source = Some("spring".into());
-                diags.push(d);
-            }
-            if m.query.is_none()
-                && parse_derived_query(&m.name).is_none()
-                && m.name.starts_with("find")
-                && !m.name.contains("By")
-            {
-                let mut d = Diagnostic::new(
-                    m.name_range,
-                    Severity::Info,
-                    format!(
-                        "Derived method `{}` is missing `By` predicate clause.",
-                        m.name
-                    ),
-                )
-                .code("SPRING_DATA_DERIVED_SYNTAX");
-                d.source = Some("spring".into());
-                diags.push(d);
+    if !facts.repositories.is_empty() {
+        let entities_by_name: HashMap<&str, &EntityDef> = model
+            .all_entities()
+            .into_iter()
+            .map(|e| (e.name.as_str(), e))
+            .collect();
+        for repo in &facts.repositories {
+            for m in &repo.methods {
+                let errs = validate_repository_method_indexed(repo, m, &entities_by_name);
+                for err in errs {
+                    let mut d = Diagnostic::new(m.name_range, Severity::Warning, err)
+                        .code("SPRING_DATA_QUERY");
+                    d.source = Some("spring".into());
+                    diags.push(d);
+                }
+                if m.query.is_none()
+                    && parse_derived_query(&m.name).is_none()
+                    && m.name.starts_with("find")
+                    && !m.name.contains("By")
+                {
+                    let mut d = Diagnostic::new(
+                        m.name_range,
+                        Severity::Info,
+                        format!(
+                            "Derived method `{}` is missing `By` predicate clause.",
+                            m.name
+                        ),
+                    )
+                    .code("SPRING_DATA_DERIVED_SYNTAX");
+                    d.source = Some("spring".into());
+                    diags.push(d);
+                }
             }
         }
     }

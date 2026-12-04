@@ -1,7 +1,7 @@
 {
   "name": "openidea-spring-web",
   "private": true,
-  "version": "0.1.5",
+  "version": "0.2.1",
   "type": "module",
   "description": "WebView UI for the OpenIDEA Spring & Spring Boot plugin",
   "scripts": {

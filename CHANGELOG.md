@@ -1,3 +1,10 @@
+## 0.2.1 (OpenIDEA API 1.21)
+
+- Fixed `ProjectCache::model_for_doc` / `model_for_doc_with_graph` panic (`expect("inserted above")`) on non-Spring YAML, `.properties`, and untitled documents that crashed the plugin and interrupted concurrent navigation indexing.
+- Added two-tier indexing for 100,000+ file workspaces: instant config-only bootstrap for editor providers (preventing synchronous scan timeouts) and native multi-threaded `project.search_text` discovery, single-call brace globs, background task fuel refills, and a 12s scan budget for full scans.
+- Rewrote the Java/Kotlin prefilter as a single-pass `@`-annotation scanner, skipped non-Spring XML (`pom.xml`, `logback*`, `*Mapper.xml`), pruned empty POJO `FileFacts` with bounded `file_hashes`, added structural bean-graph dirty checking, iterative DFS cycle detection, cached `MetadataIndex`/`EffectiveProperties`, O(1) indexed JPA entity validation, and `webview_ready` snapshot gating.
+- Optimized the WebView UI with 80-node focused dependency graph subsetting, memoized SVG pan/zoom, `useDeferredValue` filtering, and paginated lists across all tabs.
+
 ## 0.2.0 (OpenIDEA API 1.21)
 
 - Upgraded manifest and SDK to OpenIDEA API 1.21 (`engines.openidea = "^1.21"`).

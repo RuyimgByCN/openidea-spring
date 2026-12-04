@@ -184,6 +184,64 @@ export interface GraphLayout {
   height: number;
 }
 
+export interface GraphSubsetResult {
+  beans: BeanItem[];
+  truncated: boolean;
+  totalCount: number;
+}
+
+export function selectGraphSubset(
+  beans: BeanItem[],
+  edges: BeanGraphEdge[],
+  cycles: string[][],
+  selectedBeanId: string | null,
+  maxNodes = 80,
+): GraphSubsetResult {
+  if (beans.length <= maxNodes) {
+    return { beans, truncated: false, totalCount: beans.length };
+  }
+
+  const byId = new Map<string, BeanItem>();
+  for (const b of beans) byId.set(b.id, b);
+
+  const picked = new Set<string>();
+  const addId = (id: string) => {
+    if (picked.size < maxNodes && byId.has(id)) {
+      picked.add(id);
+    }
+  };
+
+  const anchorId =
+    selectedBeanId && byId.has(selectedBeanId) ? selectedBeanId : beans[0]?.id;
+  if (anchorId) {
+    addId(anchorId);
+    for (const e of edges) {
+      if (picked.size >= maxNodes) break;
+      if (e.fromId === anchorId) addId(e.toId);
+      if (e.toId === anchorId) addId(e.fromId);
+    }
+  }
+
+  for (const cyc of cycles) {
+    if (picked.size >= maxNodes) break;
+    for (const id of cyc) {
+      addId(id);
+      if (picked.size >= maxNodes) break;
+    }
+  }
+
+  for (const b of beans) {
+    if (picked.size >= maxNodes) break;
+    addId(b.id);
+  }
+
+  return {
+    beans: beans.filter((b) => picked.has(b.id)),
+    truncated: true,
+    totalCount: beans.length,
+  };
+}
+
 export function layoutBeanGraph(
   beans: BeanItem[],
   edges: BeanGraphEdge[],
@@ -214,7 +272,11 @@ export function layoutBeanGraph(
     inDeg.set(b.id, 0);
     outgoing.set(b.id, []);
   }
+  const seenEdgePairs = new Set<string>();
   for (const e of visibleEdges) {
+    const pairKey = `${e.fromId}\0${e.toId}`;
+    if (seenEdgePairs.has(pairKey)) continue;
+    seenEdgePairs.add(pairKey);
     outgoing.get(e.fromId)?.push(e.toId);
     inDeg.set(e.toId, (inDeg.get(e.toId) ?? 0) + 1);
   }
@@ -234,7 +296,8 @@ export function layoutBeanGraph(
 
   let qi = 0;
   const visited = new Set<string>();
-  while (qi < queue.length) {
+  const maxQueue = beans.length * 4 + 64;
+  while (qi < queue.length && qi < maxQueue) {
     const cur = queue[qi++];
     if (visited.has(cur)) continue;
     visited.add(cur);
@@ -243,7 +306,9 @@ export function layoutBeanGraph(
       const nextLayer = curLayer + 1;
       if ((layerMap.get(nxt) ?? -1) < nextLayer && nextLayer < beans.length + 2) {
         layerMap.set(nxt, nextLayer);
-        queue.push(nxt);
+        if (queue.length < maxQueue) {
+          queue.push(nxt);
+        }
       }
     }
   }

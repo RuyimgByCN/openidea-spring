@@ -1,7 +1,9 @@
-import { useEffect, useState } from "react";
+import { useDeferredValue, useEffect, useMemo, useState } from "react";
 import { bridge } from "../bridge";
 import type { Strings } from "../i18n";
 import type { CronExplainResult, ProjectSnapshot, SpelValidateResult } from "../types";
+
+const DATA_STEP = 60;
 
 interface Props {
   snapshot: ProjectSnapshot;
@@ -11,10 +13,64 @@ interface Props {
 }
 
 export function DataSpelTab({ snapshot, t, isZh, initialCron }: Props) {
+  const [filterQuery, setFilterQuery] = useState("");
+  const deferredFilter = useDeferredValue(filterQuery);
+  const [visibleEntitiesCount, setVisibleEntitiesCount] = useState(DATA_STEP);
+  const [visibleReposCount, setVisibleReposCount] = useState(DATA_STEP);
+  const [visibleSpelCount, setVisibleSpelCount] = useState(DATA_STEP);
+  const [visibleScheduledCount, setVisibleScheduledCount] = useState(DATA_STEP);
   const [spelInput, setSpelInput] = useState("#{@orderService.getClass().getSimpleName()}");
   const [spelResult, setSpelResult] = useState<SpelValidateResult | null>(null);
   const [cronInput, setCronInput] = useState(initialCron || "0 */15 * * * *");
   const [cronResult, setCronResult] = useState<CronExplainResult | null>(null);
+
+  useEffect(() => {
+    setVisibleEntitiesCount(DATA_STEP);
+    setVisibleReposCount(DATA_STEP);
+    setVisibleSpelCount(DATA_STEP);
+    setVisibleScheduledCount(DATA_STEP);
+  }, [deferredFilter]);
+
+  const q = deferredFilter.trim().toLowerCase();
+  const filteredEntities = useMemo(
+    () =>
+      q
+        ? snapshot.entities.filter((e) =>
+            `${e.name} ${e.tableName} ${e.fqn}`.toLowerCase().includes(q),
+          )
+        : snapshot.entities,
+    [snapshot.entities, q],
+  );
+  const filteredRepos = useMemo(
+    () =>
+      q
+        ? snapshot.repositories.filter((r) =>
+            `${r.name} ${r.entityType}`.toLowerCase().includes(q),
+          )
+        : snapshot.repositories,
+    [snapshot.repositories, q],
+  );
+  const filteredSpel = useMemo(
+    () =>
+      q
+        ? snapshot.spelSites.filter((s) => s.expr.toLowerCase().includes(q))
+        : snapshot.spelSites,
+    [snapshot.spelSites, q],
+  );
+  const filteredScheduled = useMemo(
+    () =>
+      q
+        ? snapshot.scheduledSites.filter((s) =>
+            `${s.methodName} ${s.cron ?? ""}`.toLowerCase().includes(q),
+          )
+        : snapshot.scheduledSites,
+    [snapshot.scheduledSites, q],
+  );
+
+  const visibleEntities = filteredEntities.slice(0, visibleEntitiesCount);
+  const visibleRepos = filteredRepos.slice(0, visibleReposCount);
+  const visibleSpel = filteredSpel.slice(0, visibleSpelCount);
+  const visibleScheduled = filteredScheduled.slice(0, visibleScheduledCount);
 
   const validateSpel = async (expr: string) => {
     try {
@@ -53,6 +109,14 @@ export function DataSpelTab({ snapshot, t, isZh, initialCron }: Props) {
 
   return (
     <div className="sp-split">
+      <div className="sp-toolbar">
+        <input
+          className="sp-input grow"
+          placeholder={t.common.filterPlaceholder}
+          value={filterQuery}
+          onChange={(e) => setFilterQuery(e.target.value)}
+        />
+      </div>
       <div className="sp-grid-2">
         <div className="sp-card">
           <div className="sp-card-title">{t.data.spelTitle}</div>
@@ -86,23 +150,39 @@ export function DataSpelTab({ snapshot, t, isZh, initialCron }: Props) {
               )}
             </div>
           )}
-          {snapshot.spelSites.length > 0 && (
-            <div className="sp-chips" style={{ marginTop: 8 }}>
-              {snapshot.spelSites.map((sp, idx) => (
-                <button
-                  key={idx}
-                  type="button"
-                  className="sp-btn sp-mono"
-                  onClick={() => {
-                    setSpelInput(sp.expr);
-                    void validateSpel(sp.expr);
-                    jump(sp.file, sp.line);
-                  }}
-                >
-                  {sp.expr}
-                </button>
-              ))}
-            </div>
+          {filteredSpel.length > 0 && (
+            <>
+              <div className="sp-chips" style={{ marginTop: 8 }}>
+                {visibleSpel.map((sp, idx) => (
+                  <button
+                    key={idx}
+                    type="button"
+                    className="sp-btn sp-mono"
+                    onClick={() => {
+                      setSpelInput(sp.expr);
+                      void validateSpel(sp.expr);
+                      jump(sp.file, sp.line);
+                    }}
+                  >
+                    {sp.expr}
+                  </button>
+                ))}
+              </div>
+              {filteredSpel.length > visibleSpel.length && (
+                <div className="sp-toolbar" style={{ justifyContent: "space-between", marginTop: 6 }}>
+                  <span className="sp-muted">
+                    {t.common.showing} {visibleSpel.length} / {filteredSpel.length}
+                  </span>
+                  <button
+                    type="button"
+                    className="sp-btn"
+                    onClick={() => setVisibleSpelCount((c) => c + DATA_STEP)}
+                  >
+                    {t.common.showMore}
+                  </button>
+                </div>
+              )}
+            </>
           )}
         </div>
 
@@ -140,32 +220,48 @@ export function DataSpelTab({ snapshot, t, isZh, initialCron }: Props) {
               )}
             </div>
           )}
-          {snapshot.scheduledSites.length === 0 ? (
+          {filteredScheduled.length === 0 ? (
             <div className="sp-muted" style={{ marginTop: 6 }}>
               {t.data.noScheduled}
             </div>
           ) : (
-            <div className="sp-chips" style={{ marginTop: 8 }}>
-              {snapshot.scheduledSites.map((s, idx) => (
-                <button
-                  key={idx}
-                  type="button"
-                  className="sp-btn"
-                  onClick={() => {
-                    if (s.cron) {
-                      setCronInput(s.cron);
-                      void explainCron(s.cron);
-                    }
-                    jump(s.file, s.line);
-                  }}
-                >
-                  <span style={{ fontWeight: 600 }}>{s.methodName}</span>
-                  <span className="sp-mono sp-muted">
-                    {s.cron || s.fixedRate || s.fixedDelay}
+            <>
+              <div className="sp-chips" style={{ marginTop: 8 }}>
+                {visibleScheduled.map((s, idx) => (
+                  <button
+                    key={idx}
+                    type="button"
+                    className="sp-btn"
+                    onClick={() => {
+                      if (s.cron) {
+                        setCronInput(s.cron);
+                        void explainCron(s.cron);
+                      }
+                      jump(s.file, s.line);
+                    }}
+                  >
+                    <span style={{ fontWeight: 600 }}>{s.methodName}</span>
+                    <span className="sp-mono sp-muted">
+                      {s.cron || s.fixedRate || s.fixedDelay}
+                    </span>
+                  </button>
+                ))}
+              </div>
+              {filteredScheduled.length > visibleScheduled.length && (
+                <div className="sp-toolbar" style={{ justifyContent: "space-between", marginTop: 6 }}>
+                  <span className="sp-muted">
+                    {t.common.showing} {visibleScheduled.length} / {filteredScheduled.length}
                   </span>
-                </button>
-              ))}
-            </div>
+                  <button
+                    type="button"
+                    className="sp-btn"
+                    onClick={() => setVisibleScheduledCount((c) => c + DATA_STEP)}
+                  >
+                    {t.common.showMore}
+                  </button>
+                </div>
+              )}
+            </>
           )}
         </div>
       </div>
@@ -173,39 +269,55 @@ export function DataSpelTab({ snapshot, t, isZh, initialCron }: Props) {
       <div className="sp-grid-2">
         <div className="sp-card">
           <div className="sp-card-title">
-            {t.data.entitiesTitle} ({snapshot.entities.length})
+            {t.data.entitiesTitle} ({filteredEntities.length})
           </div>
-          {snapshot.entities.length === 0 ? (
+          {filteredEntities.length === 0 ? (
             <div className="sp-muted">{t.data.noEntities}</div>
           ) : (
-            <div className="sp-chips">
-              {snapshot.entities.map((e) => (
-                <button
-                  key={e.fqn}
-                  type="button"
-                  className="sp-btn"
-                  onClick={() => jump(e.file, e.line)}
-                >
-                  <strong>{e.name}</strong>
-                  <span className="sp-mono sp-muted">@{e.tableName}</span>
-                  <span className="sp-chip">
-                    {e.fields.length} {t.data.fieldsCount}
+            <>
+              <div className="sp-chips">
+                {visibleEntities.map((e) => (
+                  <button
+                    key={e.fqn}
+                    type="button"
+                    className="sp-btn"
+                    onClick={() => jump(e.file, e.line)}
+                  >
+                    <strong>{e.name}</strong>
+                    <span className="sp-mono sp-muted">@{e.tableName}</span>
+                    <span className="sp-chip">
+                      {e.fields.length} {t.data.fieldsCount}
+                    </span>
+                  </button>
+                ))}
+              </div>
+              {filteredEntities.length > visibleEntities.length && (
+                <div className="sp-toolbar" style={{ justifyContent: "space-between", marginTop: 8 }}>
+                  <span className="sp-muted">
+                    {t.common.showing} {visibleEntities.length} / {filteredEntities.length}
                   </span>
-                </button>
-              ))}
-            </div>
+                  <button
+                    type="button"
+                    className="sp-btn"
+                    onClick={() => setVisibleEntitiesCount((c) => c + DATA_STEP)}
+                  >
+                    {t.common.showMore}
+                  </button>
+                </div>
+              )}
+            </>
           )}
         </div>
 
         <div className="sp-card">
           <div className="sp-card-title">
-            {t.data.repositoriesTitle} ({snapshot.repositories.length})
+            {t.data.repositoriesTitle} ({filteredRepos.length})
           </div>
-          {snapshot.repositories.length === 0 ? (
+          {filteredRepos.length === 0 ? (
             <div className="sp-muted">{t.data.noRepos}</div>
           ) : (
             <div className="sp-split">
-              {snapshot.repositories.map((r) => (
+              {visibleRepos.map((r) => (
                 <div key={r.name} style={{ borderBottom: "1px solid var(--sp-border)", paddingBottom: 6 }}>
                   <div
                     style={{ fontWeight: 600, color: "var(--sp-fg-strong)", cursor: "pointer" }}
@@ -240,6 +352,20 @@ export function DataSpelTab({ snapshot, t, isZh, initialCron }: Props) {
                   ))}
                 </div>
               ))}
+              {filteredRepos.length > visibleRepos.length && (
+                <div className="sp-toolbar" style={{ justifyContent: "space-between", marginTop: 6 }}>
+                  <span className="sp-muted">
+                    {t.common.showing} {visibleRepos.length} / {filteredRepos.length}
+                  </span>
+                  <button
+                    type="button"
+                    className="sp-btn"
+                    onClick={() => setVisibleReposCount((c) => c + DATA_STEP)}
+                  >
+                    {t.common.showMore}
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>

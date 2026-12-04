@@ -18,12 +18,14 @@ pub fn completion(
     _trigger: Option<&str>,
     active_profile: Option<&str>,
 ) -> Vec<CompletionItem> {
-    let model = cache.model_for_doc(&doc.path, &doc.language, &doc.text, active_profile);
+    let Some(model) = cache.model_for_doc(&doc.path, &doc.language, &doc.text, active_profile) else {
+        return Vec::new();
+    };
     let line_idx = LineIndex::new(&doc.text);
 
     // 1. YAML / Properties completion
     if matches!(doc.language.as_str(), "yaml" | "yml" | "properties") {
-        let meta_idx = metadata_index(model);
+        let meta_idx = model.metadata_index();
         let ls = line_idx.line_start_byte(at.line);
         let cursor_byte = line_idx.pos_to_byte(&doc.text, at);
         let before_cursor = &doc.text[ls..cursor_byte.min(doc.text.len())];
@@ -122,7 +124,7 @@ pub fn completion(
     if before.contains("@Value") && before.contains("${") {
         if let Some(pos) = before.rfind("${") {
             let prefix = &before[pos + 2..];
-            let meta_idx = metadata_index(model);
+            let meta_idx = model.metadata_index();
             return complete_config_keys(model, &meta_idx, prefix, active_profile);
         }
     }
@@ -271,11 +273,6 @@ pub fn completion_list(
     CompletionList { items, incomplete }
 }
 
-fn metadata_index(model: &SpringProjectModel) -> MetadataIndex {
-    let cp_classes = model.all_config_prop_classes();
-    MetadataIndex::build(&model.custom_metadata, &cp_classes)
-}
-
 fn complete_config_keys(
     model: &SpringProjectModel,
     meta_idx: &MetadataIndex,
@@ -284,11 +281,8 @@ fn complete_config_keys(
 ) -> Vec<CompletionItem> {
     let mut items = Vec::new();
     let mut seen = BTreeSet::new();
-    let eff = crate::parser_config::resolve_effective_properties(
-        &model.all_config_files(),
-        active_profile,
-    );
-    for p in eff {
+    let eff = model.effective_properties(active_profile);
+    for p in eff.iter() {
         if (prefix.is_empty()
             || p.key
                 .to_ascii_lowercase()
@@ -391,7 +385,9 @@ pub fn definition(
     at: Position,
     active_profile: Option<&str>,
 ) -> Vec<Location> {
-    let model = cache.model_for_doc(&doc.path, &doc.language, &doc.text, active_profile);
+    let Some(model) = cache.model_for_doc(&doc.path, &doc.language, &doc.text, active_profile) else {
+        return Vec::new();
+    };
     let Some(facts) = model.files.get(&doc.path) else {
         return Vec::new();
     };
@@ -509,7 +505,9 @@ pub fn line_markers(
     doc: &Document,
     active_profile: Option<&str>,
 ) -> Vec<LineMarker> {
-    let model = cache.model_for_doc(&doc.path, &doc.language, &doc.text, active_profile);
+    let Some(model) = cache.model_for_doc(&doc.path, &doc.language, &doc.text, active_profile) else {
+        return Vec::new();
+    };
     let Some(facts) = model.files.get(&doc.path) else {
         return Vec::new();
     };
@@ -585,7 +583,9 @@ pub fn code_actions(
     selection: Range,
     active_profile: Option<&str>,
 ) -> Vec<CodeAction> {
-    let model = cache.model_for_doc(&doc.path, &doc.language, &doc.text, active_profile);
+    let Some(model) = cache.model_for_doc(&doc.path, &doc.language, &doc.text, active_profile) else {
+        return Vec::new();
+    };
     let Some(facts) = model.files.get(&doc.path) else {
         return Vec::new();
     };
@@ -661,8 +661,7 @@ pub fn code_actions(
 
     // 4. Config deprecated property replacement or fuzzy typo fix
     if let Some(cf) = &facts.config_file {
-        let cp_classes = model.all_config_prop_classes();
-        let meta_idx = MetadataIndex::build(&model.custom_metadata, &cp_classes);
+        let meta_idx = model.metadata_index();
         if let Some(entry) = config_entry_at(cf, selection.start) {
             if let Some(meta) = meta_idx.get(&entry.key)
                 && meta.deprecated
@@ -779,7 +778,10 @@ pub fn resolve_code_action(
     if let Some(line_str) = data.strip_prefix("pick-qualifier:")
         && let Ok(target_line) = line_str.parse::<u32>()
     {
-        let model = cache.model_for_doc(&doc.path, &doc.language, &doc.text, active_profile);
+        let Some(model) = cache.model_for_doc(&doc.path, &doc.language, &doc.text, active_profile)
+        else {
+            return Err(Error::Cancelled);
+        };
         let Some(facts) = model.files.get(&doc.path) else {
             return Err(Error::Cancelled);
         };

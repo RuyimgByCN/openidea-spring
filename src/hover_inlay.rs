@@ -1,9 +1,8 @@
-use crate::boot_metadata::MetadataIndex;
 use crate::data_jpa::parse_derived_query;
 use crate::endpoints::{join_context_path, resolve_base_url};
 use crate::index::{BeanLookupIndex, ProjectCache};
 use crate::model::{EndpointKind, SpringProjectModel, WiringStatus};
-use crate::parser_config::{config_entry_at, resolve_effective_properties};
+use crate::parser_config::config_entry_at;
 use crate::spel_cron::{parse_and_explain_cron, validate_spel};
 use crate::text_util::{normalize_relaxed_key, position_contains};
 use openidea_plugin::hover::{Document, Hover};
@@ -39,7 +38,7 @@ pub fn hover(
     active_profile: Option<&str>,
     is_zh: bool,
 ) -> Option<Hover> {
-    let model = cache.model_for_doc(&doc.path, &doc.language, &doc.text, active_profile);
+    let model = cache.model_for_doc(&doc.path, &doc.language, &doc.text, active_profile)?;
     let facts = model.files.get(&doc.path)?;
 
     // 1. Config file hover: rich Spring Boot documentation + effective values across profiles.
@@ -47,9 +46,8 @@ pub fn hover(
     if let Some(cf) = &facts.config_file
         && let Some(entry) = config_entry_at(cf, at)
     {
-        let eff = resolve_effective_properties(&model.all_config_files(), active_profile);
-        let cp_classes = model.all_config_prop_classes();
-        let meta_idx = MetadataIndex::build(&model.custom_metadata, &cp_classes);
+        let eff = model.effective_properties(active_profile);
+        let meta_idx = model.metadata_index();
         for ph in &entry.placeholders {
             if position_contains(ph.full_range, at) {
                 let rk = normalize_relaxed_key(&ph.key);
@@ -155,9 +153,8 @@ pub fn hover(
             && let Some(key) = &v.prop_key
         {
             let rk = normalize_relaxed_key(key);
-            let eff = resolve_effective_properties(&model.all_config_files(), active_profile);
-            let cp_classes = model.all_config_prop_classes();
-            let meta_idx = MetadataIndex::build(&model.custom_metadata, &cp_classes);
+            let eff = model.effective_properties(active_profile);
+            let meta_idx = model.metadata_index();
             let resolved = eff
                 .iter()
                 .find(|p| p.relaxed_key == rk)
@@ -233,8 +230,10 @@ pub fn hover(
         if position_contains(b.name_range, at) {
             let bean_idx = BeanLookupIndex::build(model, active_profile);
             let inj_count = model
-                .all_injections()
-                .into_iter()
+                .files
+                .values()
+                .flat_map(|f| f.injections.iter())
+                .filter(|i| crate::index::bean_matches_type(b, &i.target_type))
                 .filter(|i| {
                     let (_, ts) = bean_idx.resolve(i);
                     ts.iter().any(|t| t.bean_id == b.id)
@@ -262,9 +261,9 @@ pub fn hover(
     }
 
     // 7. Endpoint hover (resolved full URL)
-    let (base_host, ctx_path) = resolve_base_url(model, active_profile);
     for ep in &facts.endpoints {
         if position_contains(ep.range, at) {
+            let (base_host, ctx_path) = resolve_base_url(model, active_profile);
             let full = join_context_path(&ctx_path, &ep.full_path);
             let url = format!("{base_host}{full}");
             return Some(
@@ -310,7 +309,9 @@ pub fn inlay_hints(
     if !prefs.enabled {
         return Vec::new();
     }
-    let model = cache.model_for_doc(&doc.path, &doc.language, &doc.text, active_profile);
+    let Some(model) = cache.model_for_doc(&doc.path, &doc.language, &doc.text, active_profile) else {
+        return Vec::new();
+    };
     let Some(facts) = model.files.get(&doc.path) else {
         return Vec::new();
     };
@@ -323,7 +324,7 @@ pub fn inlay_hints(
             .filter(|v| v.line >= range.start.line && v.line <= range.end.line)
             .collect();
         if !visible_values.is_empty() {
-            let eff = resolve_effective_properties(&model.all_config_files(), active_profile);
+            let eff = model.effective_properties(active_profile);
             let eff_by_key: HashMap<&str, _> =
                 eff.iter().map(|p| (p.relaxed_key.as_str(), p)).collect();
             for v in visible_values {

@@ -1,7 +1,10 @@
-import { useMemo, useState } from "react";
+import { useDeferredValue, useEffect, useMemo, useState } from "react";
 import { bridge } from "../bridge";
 import type { Strings } from "../i18n";
 import type { ProjectSnapshot } from "../types";
+
+const CONFIG_PROPS_STEP = 100;
+const CONFIG_CLASSES_STEP = 60;
 
 interface Props {
   snapshot: ProjectSnapshot;
@@ -12,6 +15,9 @@ interface Props {
 
 export function ConfigTab({ snapshot, t, onSnapshot, onToast }: Props) {
   const [query, setQuery] = useState("");
+  const deferredQuery = useDeferredValue(query);
+  const [visibleCount, setVisibleCount] = useState(CONFIG_PROPS_STEP);
+  const [visibleCpCount, setVisibleCpCount] = useState(CONFIG_CLASSES_STEP);
   const [leftProfile, setLeftProfile] = useState("default");
   const [rightProfile, setRightProfile] = useState(
     snapshot.discoveredProfiles.find((p) => p !== "default") ?? "default",
@@ -20,12 +26,25 @@ export function ConfigTab({ snapshot, t, onSnapshot, onToast }: Props) {
   const [convertOutput, setConvertOutput] = useState("");
 
   const filteredProps = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = deferredQuery.trim().toLowerCase();
     if (!q) return snapshot.effectiveProperties;
     return snapshot.effectiveProperties.filter((p) =>
       `${p.key} ${p.maskedValue} ${p.sourceProfile} ${p.sourceFile}`.toLowerCase().includes(q),
     );
-  }, [snapshot.effectiveProperties, query]);
+  }, [snapshot.effectiveProperties, deferredQuery]);
+
+  useEffect(() => {
+    setVisibleCount(CONFIG_PROPS_STEP);
+  }, [deferredQuery, snapshot.activeProfile]);
+
+  const visibleProps = useMemo(
+    () => filteredProps.slice(0, visibleCount),
+    [filteredProps, visibleCount],
+  );
+  const visibleCpClasses = useMemo(
+    () => snapshot.configPropClasses.slice(0, visibleCpCount),
+    [snapshot.configPropClasses, visibleCpCount],
+  );
 
   const badges = snapshot.starters.badges ?? [];
 
@@ -151,7 +170,7 @@ export function ConfigTab({ snapshot, t, onSnapshot, onToast }: Props) {
               </tr>
             </thead>
             <tbody>
-              {filteredProps.map((p) => (
+              {visibleProps.map((p) => (
                 <tr
                   key={`${p.key}-${p.sourceFile}-${p.line}`}
                   className="clickable"
@@ -179,12 +198,26 @@ export function ConfigTab({ snapshot, t, onSnapshot, onToast }: Props) {
           </table>
         </div>
       )}
+      {filteredProps.length > visibleProps.length && (
+        <div className="sp-toolbar" style={{ justifyContent: "space-between" }}>
+          <span className="sp-muted">
+            {t.common.showing} {visibleProps.length} / {filteredProps.length}
+          </span>
+          <button
+            type="button"
+            className="sp-btn"
+            onClick={() => setVisibleCount((c) => c + CONFIG_PROPS_STEP)}
+          >
+            {t.common.showMore}
+          </button>
+        </div>
+      )}
 
       {snapshot.configPropClasses.length > 0 && (
         <div className="sp-card">
           <div className="sp-card-title">{t.config.configProps}</div>
           <div className="sp-chips">
-            {snapshot.configPropClasses.map((cp) => (
+            {visibleCpClasses.map((cp) => (
               <button
                 key={cp.className}
                 type="button"
@@ -199,6 +232,20 @@ export function ConfigTab({ snapshot, t, onSnapshot, onToast }: Props) {
               </button>
             ))}
           </div>
+          {snapshot.configPropClasses.length > visibleCpClasses.length && (
+            <div className="sp-toolbar" style={{ justifyContent: "space-between", marginTop: 8 }}>
+              <span className="sp-muted">
+                {t.common.showing} {visibleCpClasses.length} / {snapshot.configPropClasses.length}
+              </span>
+              <button
+                type="button"
+                className="sp-btn"
+                onClick={() => setVisibleCpCount((c) => c + CONFIG_CLASSES_STEP)}
+              >
+                {t.common.showMore}
+              </button>
+            </div>
+          )}
         </div>
       )}
 

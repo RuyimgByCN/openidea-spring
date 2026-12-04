@@ -1,6 +1,7 @@
 use openidea_plugin::{Location, Range};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -401,6 +402,26 @@ pub struct FileFacts {
     pub duplicate_bean_methods: Vec<(String, Range)>,
 }
 
+impl FileFacts {
+    pub fn is_empty(&self) -> bool {
+        self.beans.is_empty()
+            && self.injections.is_empty()
+            && self.endpoints.is_empty()
+            && self.config_file.is_none()
+            && self.config_prop_classes.is_empty()
+            && self.value_sites.is_empty()
+            && self.entities.is_empty()
+            && self.repositories.is_empty()
+            && self.event_sites.is_empty()
+            && self.scheduled_sites.is_empty()
+            && self.proxy_issues.is_empty()
+            && self.spel_sites.is_empty()
+            && self.link_targets.is_empty()
+            && self.profile_refs.is_empty()
+            && self.duplicate_bean_methods.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActiveStarters {
@@ -523,21 +544,84 @@ pub struct EffectiveProperty {
     pub overridden_from: Vec<String>,
 }
 
+#[derive(Default)]
+struct DerivedCacheInner {
+    metadata: Option<(u64, Arc<crate::boot_metadata::MetadataIndex>)>,
+    effective_props: Option<(u64, Option<String>, Arc<Vec<EffectiveProperty>>)>,
+}
+
+#[derive(Default)]
+pub(crate) struct DerivedCaches(Mutex<DerivedCacheInner>);
+
+impl Clone for DerivedCaches {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for DerivedCaches {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DerivedCaches").finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SpringProjectModel {
     pub root: String,
     pub files: BTreeMap<String, FileFacts>,
     pub file_hashes: HashMap<String, u64>,
     pub scanned: bool,
+    pub config_bootstrapped: bool,
+    pub scan_partial: bool,
+    pub last_generation: Option<u64>,
     pub graph_dirty: bool,
     pub graph_profile: Option<String>,
+    pub config_rev: u64,
+    pub metadata_rev: u64,
     pub starters: ActiveStarters,
     pub custom_metadata: Vec<crate::boot_metadata::PropMeta>,
     pub bean_edges: Vec<BeanGraphEdge>,
     pub cycles: Vec<Vec<String>>,
+    pub(crate) caches: DerivedCaches,
 }
 
 impl SpringProjectModel {
+    pub fn metadata_index(&self) -> Arc<crate::boot_metadata::MetadataIndex> {
+        let mut guard = self.caches.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((rev, cached)) = &guard.metadata
+            && *rev == self.metadata_rev
+        {
+            return Arc::clone(cached);
+        }
+        let cp_classes = self.all_config_prop_classes();
+        let built = Arc::new(crate::boot_metadata::MetadataIndex::build(
+            &self.custom_metadata,
+            &cp_classes,
+        ));
+        guard.metadata = Some((self.metadata_rev, Arc::clone(&built)));
+        built
+    }
+
+    pub fn effective_properties(&self, active_profile: Option<&str>) -> Arc<Vec<EffectiveProperty>> {
+        let mut guard = self.caches.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((rev, prof, cached)) = &guard.effective_props
+            && *rev == self.config_rev
+            && prof.as_deref() == active_profile
+        {
+            return Arc::clone(cached);
+        }
+        let cf_refs = self.all_config_files();
+        let eff = Arc::new(crate::parser_config::resolve_effective_properties(
+            &cf_refs,
+            active_profile,
+        ));
+        guard.effective_props = Some((
+            self.config_rev,
+            active_profile.map(str::to_owned),
+            Arc::clone(&eff),
+        ));
+        eff
+    }
     pub fn all_beans(&self) -> Vec<&BeanDef> {
         self.files.values().flat_map(|f| f.beans.iter()).collect()
     }

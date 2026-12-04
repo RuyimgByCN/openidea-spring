@@ -17,17 +17,18 @@ pub mod spel_cron;
 pub mod text_util;
 
 use crate::console_rules::spring_console_rules;
-use crate::data_jpa::{generate_jpa_entity_and_repo, parse_derived_query};
+use crate::data_jpa::{generate_jpa_entity_and_repo, parse_derived_query, validate_repository_method_indexed};
 use crate::endpoints::{
     endpoints_for_host_provider, format_curl, join_context_path, resolve_base_url,
     unified_endpoints_for_panel,
 };
 use crate::hover_inlay::InlayPrefs;
 use crate::index::{
-    BeanLookupIndex, ProjectCache, bean_matches_profile, build_document_index_edges,
-    detect_language_from_path, resolve_injection, scan_project, should_index_path,
+    BeanLookupIndex, ProjectCache, bean_matches_profile, bootstrap_config_files,
+    build_document_index_edges, detect_language_from_path, is_ignored_build_path,
+    resolve_injection, scan_project, should_index_path,
 };
-use crate::model::{EndpointDef, SpringProjectModel};
+use crate::model::{EndpointDef, EntityDef, SpringProjectModel};
 use crate::parser_config::{
     properties_to_yaml, render_effective_for_diff, resolve_effective_properties, yaml_to_properties,
 };
@@ -81,6 +82,7 @@ pub struct SpringPlugin {
     console_highlight_override: Option<bool>,
     pending_panel_action: Option<Value>,
     last_project_root: Option<String>,
+    webview_ready: bool,
 }
 
 fn effective_locale() -> String {
@@ -405,9 +407,11 @@ impl SpringPlugin {
         if !matches!(language, "java" | "kotlin") {
             return;
         }
-        let prof = self.doc_profile(path, language, text);
-        let root = self.project_root_for_path(path);
-        let model = self.cache.model_for_doc(path, language, text, prof.as_deref());
+        let prof = self.doc_profile_without_scan(path);
+        let Some(model) = self.cache.model_for_doc(path, language, text, prof.as_deref()) else {
+            let _ = host::set_styled_decorations(path, "spring-inactive-profile", &[]);
+            return;
+        };
         let Some(facts) = model.files.get(path) else {
             let _ = host::set_styled_decorations(path, "spring-inactive-profile", &[]);
             return;
@@ -432,7 +436,7 @@ impl SpringPlugin {
                 });
             }
         }
-        let _ = root;
+        let _ = items;
         let _ = host::set_styled_decorations(path, "spring-inactive-profile", &items);
     }
 
@@ -543,6 +547,7 @@ impl SpringPlugin {
             "extra": extra,
         });
         self.pending_panel_action = Some(payload.clone());
+        self.webview_ready = true;
         let _ = host::reveal_view("spring");
         let cur = self.current_root();
         let snapshot = self.build_snapshot_json(cur.as_deref());
@@ -687,11 +692,10 @@ impl SpringPlugin {
             })
             .collect();
 
-        let cf_refs = model.all_config_files();
-        let eff_props = resolve_effective_properties(&cf_refs, active_profile.as_deref());
+        let eff_props = model.effective_properties(active_profile.as_deref());
         // Never transmit raw secret property values over the UI bridge; send only `maskedValue`.
         let eff_json: Vec<Value> = eff_props
-            .into_iter()
+            .iter()
             .map(|p| {
                 json!({
                     "key": p.key,
@@ -726,6 +730,8 @@ impl SpringPlugin {
             .collect();
 
         let entities = model.all_entities();
+        let entities_by_name: HashMap<&str, &EntityDef> =
+            entities.iter().map(|e| (e.name.as_str(), *e)).collect();
         let entities_json: Vec<Value> = entities
             .iter()
             .map(|e| {
@@ -753,7 +759,8 @@ impl SpringPlugin {
                     .methods
                     .iter()
                     .map(|m| {
-                        let errors = crate::data_jpa::validate_repository_method(r, m, &entities);
+                        let errors =
+                            validate_repository_method_indexed(r, m, &entities_by_name);
                         let derived = if m.query.is_none() {
                             parse_derived_query(&m.name)
                                 .map(|ast| ast.to_jpql_preview(&r.entity_type))
@@ -954,6 +961,7 @@ impl SpringPlugin {
         } else if let Some(p) = host::project_of(path)
             && let Ok(root) = p.root()
         {
+            self.cache.get_or_init(&root);
             self.last_project_root = Some(root.clone());
             Some(root)
         } else {
@@ -967,9 +975,13 @@ impl SpringPlugin {
             && let Ok(root) = p.root()
         {
             self.last_project_root = Some(root.clone());
-            if self.cache.projects.get(&root).is_none_or(|m| !m.scanned) {
-                let prof = self.active_profile_for_root(Some(&root));
-                scan_project(&mut self.cache, &p, prof.as_deref(), false, false);
+            if self
+                .cache
+                .projects
+                .get(&root)
+                .is_none_or(|m| !m.scanned && !m.config_bootstrapped)
+            {
+                bootstrap_config_files(&mut self.cache, &p);
             }
             return self.active_profile_for_root(Some(&root));
         }
@@ -1758,13 +1770,9 @@ impl Plugin for SpringPlugin {
                         && let Ok(root) = project.root()
                         && let Ok(text) = project.read_file(path)
                     {
-                        self.sync_profile_decorations(path, detect_language_from_path(path), &text);
-                        self.cache.update_file_lazy(
-                            &root,
-                            path,
-                            detect_language_from_path(path),
-                            &text,
-                        );
+                        let lang = detect_language_from_path(path);
+                        self.cache.update_file_lazy(&root, path, lang, &text);
+                        self.sync_profile_decorations(path, lang, &text);
                         self.last_project_root = Some(root);
                         model_dirty = true;
                     }
@@ -1774,22 +1782,42 @@ impl Plugin for SpringPlugin {
                         && let Ok(root) = project.root()
                     {
                         if batch.created.len() + batch.modified.len() > 200 {
-                            for path in batch
-                                .created
-                                .iter()
-                                .chain(&batch.modified)
-                                .chain(&batch.removed)
-                            {
-                                self.cache.invalidate_file_path(&root, path);
-                            }
-                            if let Some(model) = self.cache.projects.get_mut(&root) {
-                                model.scanned = false;
-                                model.graph_dirty = true;
+                            let total_events = batch.created.len()
+                                + batch.modified.len()
+                                + batch.removed.len();
+                            if total_events > 2000 {
+                                if let Some(model) = self.cache.projects.get_mut(&root) {
+                                    model.files.clear();
+                                    model.file_hashes.clear();
+                                    model.scanned = false;
+                                    model.config_bootstrapped = false;
+                                    model.scan_partial = false;
+                                    model.graph_dirty = true;
+                                    model.config_rev = model.config_rev.wrapping_add(1);
+                                    model.metadata_rev = model.metadata_rev.wrapping_add(1);
+                                }
+                            } else {
+                                for path in batch
+                                    .created
+                                    .iter()
+                                    .chain(&batch.modified)
+                                    .chain(&batch.removed)
+                                {
+                                    if should_index_path(path) {
+                                        self.cache.invalidate_file_path(&root, path);
+                                    }
+                                }
+                                if let Some(model) = self.cache.projects.get_mut(&root) {
+                                    model.scanned = false;
+                                    model.scan_partial = false;
+                                    model.graph_dirty = true;
+                                }
                             }
                             model_dirty = true;
                         } else {
                             for path in batch.created.iter().chain(&batch.modified) {
-                                if should_index_path(path)
+                                if !is_ignored_build_path(path)
+                                    && should_index_path(path)
                                     && let Ok(text) = project.read_file(path)
                                 {
                                     self.cache.update_file_lazy(
@@ -1802,7 +1830,7 @@ impl Plugin for SpringPlugin {
                                 }
                             }
                             for removed in &batch.removed {
-                                if should_index_path(removed) {
+                                if !is_ignored_build_path(removed) && should_index_path(removed) {
                                     self.cache.remove_file_lazy(&root, removed);
                                     model_dirty = true;
                                 }
@@ -1814,8 +1842,17 @@ impl Plugin for SpringPlugin {
                     if let Some(p) = host::project_of(path)
                         && let Ok(root) = p.root()
                     {
-                        if let Ok(text) = p.read_file(path) {
-                            self.sync_profile_decorations(path, detect_language_from_path(path), &text);
+                        let lower = path.to_ascii_lowercase();
+                        if (lower.ends_with(".java")
+                            || lower.ends_with(".kt")
+                            || lower.ends_with(".kts"))
+                            && let Ok(text) = p.read_file(path)
+                        {
+                            self.sync_profile_decorations(
+                                path,
+                                detect_language_from_path(path),
+                                &text,
+                            );
                         }
                         self.last_project_root = Some(root);
                         self.update_status_bar(self.last_project_root.as_deref());
@@ -1824,6 +1861,7 @@ impl Plugin for SpringPlugin {
                 Event::Other { kind, data } if kind == "caret-moved" => {
                     if let Ok(v) = serde_json::from_str::<Value>(data)
                         && let Some(path) = v.get("path").and_then(Value::as_str)
+                        && should_index_path(path)
                     {
                         let pos_val = v.get("position").unwrap_or(&v);
                         let line = pos_val
@@ -1875,12 +1913,20 @@ impl Plugin for SpringPlugin {
             self.sync_console_rules();
             let root = self.current_root();
             self.update_status_bar(root.as_deref());
-            self.push_snapshot_to_webview(root.as_deref());
+            if self.webview_ready {
+                self.push_snapshot_to_webview(root.as_deref());
+            }
         } else if model_dirty {
             let root = self.current_root();
             self.update_status_bar(root.as_deref());
             host::refresh_view("spring-services");
-            self.push_snapshot_to_webview(root.as_deref());
+            let is_scanned = root
+                .as_deref()
+                .and_then(|r| self.cache.projects.get(r))
+                .is_some_and(|m| m.scanned);
+            if self.webview_ready && is_scanned {
+                self.push_snapshot_to_webview(root.as_deref());
+            }
         }
     }
 
@@ -2212,6 +2258,7 @@ impl Views for SpringPlugin {
                 {
                     match msg.get("op").and_then(Value::as_str) {
                         Some("ready") => {
+                            self.webview_ready = true;
                             let root = self.ensure_active_scanned(Some(ctx), false, false);
                             let locale = effective_locale();
                             let pending = self.pending_panel_action.take();
@@ -2265,6 +2312,9 @@ impl Providers for SpringPlugin {
         at: Position,
         trigger: Option<&str>,
     ) -> Vec<CompletionItem> {
+        if !should_index_path(&doc.path) {
+            return Vec::new();
+        }
         let prof = self.doc_profile(&doc.path, &doc.language, &doc.text);
         providers::completion(&mut self.cache, doc, at, trigger, prof.as_deref())
     }
@@ -2275,11 +2325,20 @@ impl Providers for SpringPlugin {
         at: Position,
         trigger: Option<&str>,
     ) -> CompletionList {
+        if !should_index_path(&doc.path) {
+            return CompletionList {
+                items: Vec::new(),
+                incomplete: false,
+            };
+        }
         let prof = self.doc_profile(&doc.path, &doc.language, &doc.text);
         providers::completion_list(&mut self.cache, doc, at, trigger, prof.as_deref())
     }
 
     fn code_actions(&mut self, doc: &ProviderDoc, selection: Range) -> Vec<CodeAction> {
+        if !should_index_path(&doc.path) {
+            return Vec::new();
+        }
         let prof = self.doc_profile(&doc.path, &doc.language, &doc.text);
         providers::code_actions(&mut self.cache, doc, selection, prof.as_deref())
     }
@@ -2294,11 +2353,17 @@ impl Providers for SpringPlugin {
     }
 
     fn definition(&mut self, doc: &ProviderDoc, at: Position) -> Vec<Location> {
+        if !should_index_path(&doc.path) {
+            return Vec::new();
+        }
         let prof = self.doc_profile(&doc.path, &doc.language, &doc.text);
         providers::definition(&mut self.cache, doc, at, prof.as_deref())
     }
 
     fn line_markers(&mut self, doc: &ProviderDoc) -> Vec<LineMarker> {
+        if !should_index_path(&doc.path) {
+            return Vec::new();
+        }
         let prof = self.doc_profile(&doc.path, &doc.language, &doc.text);
         providers::line_markers(&mut self.cache, doc, prof.as_deref())
     }
@@ -2306,6 +2371,9 @@ impl Providers for SpringPlugin {
 
 impl HoverProvider for SpringPlugin {
     fn hover(&mut self, doc: &HoverDoc, at: Position) -> Option<Hover> {
+        if !should_index_path(&doc.path) {
+            return None;
+        }
         let prof = self.doc_profile(&doc.path, &doc.language, &doc.text);
         hover_inlay::hover(&mut self.cache, doc, at, prof.as_deref(), is_zh())
     }
@@ -2317,6 +2385,9 @@ impl InlayHints for SpringPlugin {
         doc: &openidea_plugin::inlay_hints::Document,
         range: Range,
     ) -> Vec<InlayHint> {
+        if !should_index_path(&doc.path) {
+            return Vec::new();
+        }
         let prof = self.doc_profile(&doc.path, &doc.language, &doc.text);
         hover_inlay::inlay_hints(
             &mut self.cache,
@@ -2331,6 +2402,9 @@ impl InlayHints for SpringPlugin {
 
 impl DiagnosticsProvider for SpringPlugin {
     fn diagnostics(&mut self, doc: &DiagnosticsDoc) -> Vec<Diagnostic> {
+        if !should_index_path(&doc.path) {
+            return Vec::new();
+        }
         let prof = self.doc_profile(&doc.path, &doc.language, &doc.text);
         let enabled = host::setting_bool("diagnosticsEnabled").unwrap_or(true);
         let warn_field = host::setting_bool("warnFieldInjection").unwrap_or(true);
@@ -2384,16 +2458,25 @@ impl SearchProvider for SpringPlugin {
 
 impl LanguageFeatures for SpringPlugin {
     fn implementation(&mut self, doc: &LangDoc, at: Position) -> Vec<Location> {
+        if !should_index_path(&doc.path) {
+            return Vec::new();
+        }
         let prof = self.doc_profile(&doc.path, &doc.language, &doc.text);
         language_features::implementation(&mut self.cache, doc, at, prof.as_deref())
     }
 
     fn document_links(&mut self, doc: &LangDoc) -> Vec<DocumentLink> {
+        if !should_index_path(&doc.path) {
+            return Vec::new();
+        }
         let prof = self.doc_profile(&doc.path, &doc.language, &doc.text);
         language_features::document_links(&mut self.cache, doc, prof.as_deref())
     }
 
     fn gutter_actions(&mut self, doc: &LangDoc) -> Vec<GutterAction> {
+        if !should_index_path(&doc.path) {
+            return Vec::new();
+        }
         let prof = self.doc_profile_without_scan(&doc.path);
         language_features::gutter_actions(&mut self.cache, doc, prof.as_deref())
     }
@@ -2401,6 +2484,9 @@ impl LanguageFeatures for SpringPlugin {
 
 impl Injections for SpringPlugin {
     fn injections(&mut self, doc: &LangDoc) -> Vec<Injection> {
+        if !should_index_path(&doc.path) {
+            return Vec::new();
+        }
         let prof = self.doc_profile_without_scan(&doc.path);
         language_features::sql_injections(&mut self.cache, doc, prof.as_deref())
     }
@@ -2408,6 +2494,9 @@ impl Injections for SpringPlugin {
 
 impl FileActions for SpringPlugin {
     fn file_actions(&mut self, doc: &ProviderDoc, selection: Range) -> Vec<FileAction> {
+        if !should_index_path(&doc.path) {
+            return Vec::new();
+        }
         let prof = self.doc_profile(&doc.path, &doc.language, &doc.text);
         language_features::file_actions(&mut self.cache, doc, selection, prof.as_deref())
     }
@@ -3231,5 +3320,186 @@ public interface RemoteClient {
             &inv,
         );
         assert!(!plugin.cache.projects.contains_key("/project"));
+    }
+
+    #[test]
+    fn providers_ignore_non_spring_yaml_and_properties_before_scan() {
+        let _mock = MockHost::install();
+        let mut plugin = SpringPlugin::default();
+
+        for (path, lang, text) in [
+            (
+                "/project/docker-compose.yml",
+                "yaml",
+                "services:\n  app:\n    image: openjdk:21\n",
+            ),
+            (
+                "/project/gradle.properties",
+                "properties",
+                "org.gradle.jvmargs=-Xmx2g\n",
+            ),
+        ] {
+            let pdoc = ProviderDoc {
+                path: path.into(),
+                language: lang.into(),
+                version: 1,
+                text: text.into(),
+            };
+            let hdoc = HoverDoc {
+                path: path.into(),
+                language: lang.into(),
+                version: 1,
+                text: text.into(),
+            };
+            let idoc = openidea_plugin::inlay_hints::Document {
+                path: path.into(),
+                language: lang.into(),
+                version: 1,
+                text: text.into(),
+            };
+            let ddoc = DiagnosticsDoc {
+                path: path.into(),
+                language: lang.into(),
+                version: 1,
+                text: text.into(),
+            };
+            let ldoc = LangDoc {
+                path: path.into(),
+                language: lang.into(),
+                version: 1,
+                text: text.into(),
+            };
+            let pos = Position::new(0, 2);
+            let range = Range::new(Position::new(0, 0), Position::new(2, 0));
+
+            assert!(plugin.hover(&hdoc, pos).is_none());
+            assert!(plugin.inlay_hints(&idoc, range).is_empty());
+            assert!(plugin.diagnostics(&ddoc).is_empty());
+            assert!(plugin.completion(&pdoc, pos, None).is_empty());
+            let cl = plugin.completion_list(&pdoc, pos, None);
+            assert!(cl.items.is_empty());
+            assert!(!cl.incomplete);
+            assert!(plugin.definition(&pdoc, pos).is_empty());
+            assert!(plugin.line_markers(&pdoc).is_empty());
+            assert!(plugin.code_actions(&pdoc, range).is_empty());
+            assert!(plugin.implementation(&ldoc, pos).is_empty());
+            assert!(plugin.document_links(&ldoc).is_empty());
+            assert!(plugin.gutter_actions(&ldoc).is_empty());
+            assert!(plugin.injections(&ldoc).is_empty());
+            assert!(plugin.file_actions(&pdoc, range).is_empty());
+        }
+
+        assert!(plugin.cache.projects.is_empty());
+    }
+
+    #[test]
+    fn snapshot_push_is_gated_by_webview_ready_and_editor_focus_skips_full_scan() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "events",
+        ]);
+        seed_project(&mock);
+        let mut plugin = SpringPlugin::default();
+        let inv = mock.invocation();
+
+        // Focusing a Java file must not trigger a full project scan
+        let java_path = "/project/src/main/java/com/example/demo/OrderService.java";
+        plugin.handle_events(&[Event::EditorFocused(Some(java_path.into()))], &inv);
+        assert!(
+            plugin
+                .cache
+                .projects
+                .get("/project")
+                .is_none_or(|m| !m.scanned),
+            "EditorFocused must not trigger scan_project"
+        );
+
+        // Saving a file before the WebView is ready must NOT serialize/push a full snapshot
+        plugin.handle_events(&[Event::FileSaved(java_path.into())], &inv);
+        assert!(
+            !mock
+                .view_messages()
+                .iter()
+                .any(|(v, m)| v == "spring" && m.contains(r#""op":"snapshot""#)),
+            "should not push snapshot before webview ready"
+        );
+
+        // Once WebView sends ready (which scans the project), subsequent FileSaved pushes snapshot
+        plugin
+            .handle(
+                "spring",
+                ViewEvent::Message(r#"{"op":"ready"}"#.into()),
+                &inv,
+            )
+            .unwrap();
+        assert!(plugin.webview_ready);
+        assert!(plugin.cache.projects.get("/project").unwrap().scanned);
+
+        let new_svc = "/project/src/main/java/com/example/demo/ExtraSvc.java";
+        mock.add_file(
+            new_svc,
+            "package com.example.demo;\nimport org.springframework.stereotype.Service;\n@Service public class ExtraSvc {}\n",
+        );
+        plugin.handle_events(&[Event::FileSaved(new_svc.into())], &inv);
+        assert!(
+            mock.view_messages()
+                .iter()
+                .any(|(v, m)| v == "spring" && m.contains(r#""op":"snapshot""#)),
+            "should push snapshot on FileSaved after webview is ready"
+        );
+    }
+
+    #[test]
+    fn hover_and_diagnostics_bootstrap_config_without_full_scan() {
+        let mock = MockHost::install().with_capabilities(&["project.read", "editor.read"]);
+        seed_project(&mock);
+        let mut plugin = SpringPlugin::default();
+
+        // A file with @Value("${server.port}") + an unresolved field injection before full scan
+        let java_path = "/project/src/main/java/com/example/demo/OrderService.java";
+        let java_text = sample_service_java();
+
+        let hover_doc = HoverDoc {
+            path: java_path.into(),
+            language: "java".into(),
+            version: 1,
+            text: java_text.into(),
+        };
+        let _ = plugin.hover(&hover_doc, Position::new(6, 20));
+
+        let model = plugin.cache.projects.get("/project").expect("bootstrapped");
+        assert!(model.config_bootstrapped);
+        assert!(
+            !model.scanned,
+            "interactive hover must bootstrap config files without full scan_project"
+        );
+
+        // Diagnostics before full scan must NOT emit false-positive SPRING_MISSING_BEAN
+        let diag_doc = DiagnosticsDoc {
+            path: java_path.into(),
+            language: "java".into(),
+            version: 1,
+            text: java_text.into(),
+        };
+        let diags = plugin.diagnostics(&diag_doc);
+        assert!(
+            !diags.iter().any(|d| d.code.as_deref() == Some("SPRING_MISSING_BEAN")),
+            "must not report SPRING_MISSING_BEAN before full project scan completes"
+        );
+
+        // Config hover still resolves effective properties from bootstrapped application.yml
+        let cfg_path = "/project/src/main/resources/application.yml";
+        let cfg_text = sample_yaml();
+        let cfg_hover = plugin.hover(
+            &HoverDoc {
+                path: cfg_path.into(),
+                language: "yaml".into(),
+                version: 1,
+                text: cfg_text.into(),
+            },
+            Position::new(1, 3),
+        );
+        assert!(cfg_hover.is_some());
     }
 }

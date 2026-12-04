@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useDeferredValue, useEffect, useMemo, useState } from "react";
 import { bridge, filterEndpoints } from "../bridge";
 import type { Strings } from "../i18n";
 import type { ProjectSnapshot, UnifiedEndpointItem } from "../types";
@@ -10,24 +10,36 @@ interface Props {
 }
 
 const HTTP_METHODS = ["ALL", "GET", "POST", "PUT", "DELETE", "PATCH"];
+const ENDPOINTS_STEP = 100;
 
 export function EndpointsTab({ snapshot, t, onToast }: Props) {
   const [query, setQuery] = useState("");
+  const deferredQuery = useDeferredValue(query);
   const [method, setMethod] = useState("ALL");
   const [framework, setFramework] = useState("ALL");
   const [conflictsOnly, setConflictsOnly] = useState(false);
   const [runtimeOnly, setRuntimeOnly] = useState(false);
+  const [visibleCount, setVisibleCount] = useState(ENDPOINTS_STEP);
 
   const items = useMemo(
     () =>
       filterEndpoints(snapshot.endpoints, {
-        query,
+        query: deferredQuery,
         method,
         framework,
         conflictsOnly,
         runtimeOnly,
       }),
-    [snapshot.endpoints, query, method, framework, conflictsOnly, runtimeOnly],
+    [snapshot.endpoints, deferredQuery, method, framework, conflictsOnly, runtimeOnly],
+  );
+
+  useEffect(() => {
+    setVisibleCount(ENDPOINTS_STEP);
+  }, [deferredQuery, method, framework, conflictsOnly, runtimeOnly]);
+
+  const visibleItems = useMemo(
+    () => items.slice(0, visibleCount),
+    [items, visibleCount],
   );
 
   const openEndpoint = (ep: UnifiedEndpointItem) => {
@@ -116,7 +128,7 @@ export function EndpointsTab({ snapshot, t, onToast }: Props) {
               </tr>
             </thead>
             <tbody>
-              {items.map((ep) => (
+              {visibleItems.map((ep) => (
                 <tr key={ep.id} className="clickable" onClick={() => openEndpoint(ep)}>
                   <td>
                     <div className="sp-chips">
@@ -162,6 +174,20 @@ export function EndpointsTab({ snapshot, t, onToast }: Props) {
               ))}
             </tbody>
           </table>
+        </div>
+      )}
+      {items.length > visibleItems.length && (
+        <div className="sp-toolbar" style={{ justifyContent: "space-between" }}>
+          <span className="sp-muted">
+            {t.common.showing} {visibleItems.length} / {items.length}
+          </span>
+          <button
+            type="button"
+            className="sp-btn"
+            onClick={() => setVisibleCount((c) => c + ENDPOINTS_STEP)}
+          >
+            {t.common.showMore}
+          </button>
         </div>
       )}
     </div>

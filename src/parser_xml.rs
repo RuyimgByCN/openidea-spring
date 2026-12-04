@@ -6,19 +6,33 @@ use crate::text_util::{LineIndex, normalize_relaxed_key, simple_type_name};
 use openidea_plugin::Range;
 use std::collections::BTreeSet;
 
+pub(crate) fn is_non_spring_xml_path(path: &str) -> bool {
+    let file_name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let lower = file_name.to_ascii_lowercase();
+    lower == "pom.xml"
+        || lower == "settings.xml"
+        || lower == "androidmanifest.xml"
+        || lower.starts_with("logback")
+        || lower.starts_with("log4j")
+        || lower.ends_with("mapper.xml")
+        || lower.starts_with("checkstyle")
+        || lower.starts_with("spotbugs")
+        || lower.starts_with("pmd")
+}
+
 pub fn parse_spring_xml(path: &str, text: &str) -> FileFacts {
     let mut facts = FileFacts {
         path: path.to_owned(),
         language: "xml".to_owned(),
         ..FileFacts::default()
     };
-    if !text.contains("<bean")
-        && !text.contains("<property")
-        && !text.contains("<constructor-arg")
-        && !text.contains("<prop")
-        && !text.contains("<import")
-        && !text.contains("property-placeholder")
-        && !text.contains("${")
+    if is_non_spring_xml_path(path)
+        || (!text.contains("<beans")
+            && !text.contains("springframework.org/schema")
+            && !text.contains("<bean ")
+            && !text.contains("<bean\t")
+            && !text.contains("<bean\n")
+            && !text.contains("<bean>"))
     {
         return facts;
     }
@@ -449,5 +463,16 @@ mod tests {
         assert_eq!(cf.entries[0].key, "jdbcUrl");
         assert_eq!(cf.entries[1].key, "app.title");
         assert_eq!(cf.entries[1].value, "中文标题");
+    }
+
+    #[test]
+    fn ignores_non_spring_xml_files_such_as_pom_and_mybatis_mappers() {
+        let pom = r#"<project><properties><java.version>${project.version}</java.version></properties></project>"#;
+        let pom_facts = parse_spring_xml("/p/pom.xml", pom);
+        assert!(pom_facts.is_empty());
+
+        let mapper = r#"<mapper namespace="com.example.UserMapper"><select id="get">${id}</select></mapper>"#;
+        let mapper_facts = parse_spring_xml("/p/src/main/resources/mapper/UserMapper.xml", mapper);
+        assert!(mapper_facts.is_empty());
     }
 }

@@ -5,17 +5,68 @@ use crate::model::{
 };
 use crate::parser_config::{is_spring_config_path, parse_config_file};
 use crate::parser_java::parse_jvm_source;
-use crate::parser_xml::parse_spring_xml;
+use crate::parser_xml::{is_non_spring_xml_path, parse_spring_xml};
 use crate::text_util::{normalize_relaxed_key, path_within_root, profile_expression_matches};
 use openidea_plugin::indexing::{Alias, Anchor, Document as IndexDoc, Edges};
-use openidea_plugin::{DependencyNode, Project, host};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use openidea_plugin::{DependencyNode, Project, TextQuery, host};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::time::{Duration, Instant};
 
-const MAX_SCAN_FILES_PER_GLOB: u32 = 800;
-const MAX_TOTAL_SCAN_FILES: usize = 1500;
+const MAX_CONFIG_XML_PER_GLOB: u32 = 400;
+const MAX_MAIN_JVM_PER_GLOB: u32 = 2500;
+const MAX_FALLBACK_JVM_PER_GLOB: u32 = 1500;
+const MAX_TOTAL_SCAN_FILES: usize = 4000;
 const MAX_SCAN_FILE_BYTES: usize = 512 * 1024;
+const MAX_METADATA_FILE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PARSE_BYTES: usize = 1024 * 1024;
-const AUTO_TASK_THRESHOLD: usize = 25;
+const MAX_EMPTY_FILE_HASHES: usize = 20_000;
+const MAX_SCAN_DURATION_MS: u64 = 12_000;
+
+fn bean_graph_signature_changed(old: Option<&FileFacts>, new: Option<&FileFacts>) -> bool {
+    let old_beans = old.map_or(&[][..], |f| f.beans.as_slice());
+    let new_beans = new.map_or(&[][..], |f| f.beans.as_slice());
+    if old_beans.len() != new_beans.len() {
+        return true;
+    }
+    for (a, b) in old_beans.iter().zip(new_beans.iter()) {
+        if a.id != b.id
+            || a.name != b.name
+            || a.class_name != b.class_name
+            || a.class_fqn != b.class_fqn
+            || a.interfaces != b.interfaces
+            || a.superclass != b.superclass
+            || a.is_primary != b.is_primary
+            || a.profiles != b.profiles
+            || a.qualifiers.len() != b.qualifiers.len()
+            || a.qualifiers
+                .iter()
+                .zip(b.qualifiers.iter())
+                .any(|((qa, _), (qb, _))| qa != qb)
+        {
+            return true;
+        }
+    }
+
+    let old_injs = old.map_or(&[][..], |f| f.injections.as_slice());
+    let new_injs = new.map_or(&[][..], |f| f.injections.as_slice());
+    if old_injs.len() != new_injs.len() {
+        return true;
+    }
+    for (a, b) in old_injs.iter().zip(new_injs.iter()) {
+        if a.owner_bean != b.owner_bean
+            || a.owner_class != b.owner_class
+            || a.target_type != b.target_type
+            || a.field_or_param_name != b.field_or_param_name
+            || a.qualifier.as_ref().map(|(q, _)| q.as_str())
+                != b.qualifier.as_ref().map(|(q, _)| q.as_str())
+            || a.required != b.required
+            || a.is_collection_or_provider != b.is_collection_or_provider
+        {
+            return true;
+        }
+    }
+    false
+}
 
 pub fn content_hash(text: &str) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
@@ -43,9 +94,32 @@ impl ProjectCache {
 
     pub fn insert_file_facts(&mut self, root: &str, path: &str, hash: u64, facts: FileFacts) {
         let model = self.get_or_init(root);
-        model.files.insert(path.to_owned(), facts);
-        model.file_hashes.insert(path.to_owned(), hash);
-        model.graph_dirty = true;
+        let new_non_empty = (!facts.is_empty()).then_some(&facts);
+        let old = model.files.get(path);
+        if bean_graph_signature_changed(old, new_non_empty) {
+            model.graph_dirty = true;
+        }
+        if old.and_then(|f| f.config_file.as_ref())
+            != new_non_empty.and_then(|f| f.config_file.as_ref())
+        {
+            model.config_rev = model.config_rev.wrapping_add(1);
+        }
+        if old.map(|f| f.config_prop_classes.as_slice())
+            != new_non_empty.map(|f| f.config_prop_classes.as_slice())
+        {
+            model.metadata_rev = model.metadata_rev.wrapping_add(1);
+        }
+        if facts.is_empty() {
+            if model.file_hashes.len() < MAX_EMPTY_FILE_HASHES
+                || model.file_hashes.contains_key(path)
+            {
+                model.file_hashes.insert(path.to_owned(), hash);
+            }
+            model.files.remove(path);
+        } else {
+            model.file_hashes.insert(path.to_owned(), hash);
+            model.files.insert(path.to_owned(), facts);
+        }
     }
 
     pub fn update_file_lazy(&mut self, root: &str, path: &str, language: &str, text: &str) {
@@ -55,7 +129,6 @@ impl ProjectCache {
         let hash = content_hash(text);
         if let Some(model) = self.projects.get(root)
             && model.file_hashes.get(path) == Some(&hash)
-            && model.files.contains_key(path)
         {
             return;
         }
@@ -65,21 +138,39 @@ impl ProjectCache {
 
     pub fn invalidate_file_path(&mut self, root: &str, path: &str) {
         if let Some(model) = self.projects.get_mut(root) {
-            model.files.remove(path);
-            model.file_hashes.remove(path);
-            let clean_root = root.trim_end_matches('/');
-            if let Some(rel) = path
-                .strip_prefix(clean_root)
-                .and_then(|s| s.strip_prefix('/'))
-            {
-                model.files.remove(rel);
-                model.file_hashes.remove(rel);
-            } else if !clean_root.is_empty() && !path.starts_with('/') {
-                let abs = format!("{clean_root}/{path}");
-                model.files.remove(&abs);
-                model.file_hashes.remove(&abs);
+            if model.files.is_empty() && model.file_hashes.is_empty() {
+                return;
             }
-            model.graph_dirty = true;
+            let mut removed = model.files.remove(path);
+            let removed_hash = model.file_hashes.remove(path).is_some();
+            if removed.is_none() && !removed_hash {
+                let clean_root = root.trim_end_matches('/');
+                if let Some(rel) = path
+                    .strip_prefix(clean_root)
+                    .and_then(|s| s.strip_prefix('/'))
+                {
+                    removed = model.files.remove(rel);
+                    let _ = model.file_hashes.remove(rel);
+                } else if !clean_root.is_empty() && !path.starts_with('/') {
+                    let abs = format!("{clean_root}/{path}");
+                    removed = model.files.remove(&abs);
+                    let _ = model.file_hashes.remove(&abs);
+                }
+            }
+            if let Some(old) = removed {
+                if !old.beans.is_empty() || !old.injections.is_empty() {
+                    model.graph_dirty = true;
+                }
+                if old.config_file.is_some() {
+                    model.config_rev = model.config_rev.wrapping_add(1);
+                    model.config_bootstrapped = false;
+                }
+                if !old.config_prop_classes.is_empty() {
+                    model.metadata_rev = model.metadata_rev.wrapping_add(1);
+                }
+            } else if is_spring_config_path(path) {
+                model.config_bootstrapped = false;
+            }
         }
     }
 
@@ -128,10 +219,13 @@ impl ProjectCache {
         doc_lang: &str,
         doc_text: &str,
         _active_profile: Option<&str>,
-    ) -> &SpringProjectModel {
+    ) -> Option<&SpringProjectModel> {
+        if !should_index_path(doc_path) {
+            return None;
+        }
         let root = self.resolve_root_for_doc(doc_path);
         self.update_file_lazy(&root, doc_path, doc_lang, doc_text);
-        self.projects.get(&root).expect("inserted above")
+        self.projects.get(&root)
     }
 
     pub fn model_for_doc_with_graph(
@@ -140,10 +234,13 @@ impl ProjectCache {
         doc_lang: &str,
         doc_text: &str,
         active_profile: Option<&str>,
-    ) -> &SpringProjectModel {
+    ) -> Option<&SpringProjectModel> {
+        if !should_index_path(doc_path) {
+            return None;
+        }
         let root = self.resolve_root_for_doc(doc_path);
         self.update_file_lazy(&root, doc_path, doc_lang, doc_text);
-        let model = self.projects.get_mut(&root).expect("inserted above");
+        let model = self.projects.get_mut(&root)?;
         if model
             .files
             .get(doc_path)
@@ -151,18 +248,20 @@ impl ProjectCache {
         {
             model.ensure_bean_graph(active_profile);
         }
-        self.projects.get(&root).expect("inserted above")
+        self.projects.get(&root)
     }
 }
 
 pub fn should_index_path(path: &str) -> bool {
+    if is_ignored_build_path(path) {
+        return false;
+    }
     let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".java")
-        || lower.ends_with(".kt")
-        || lower.ends_with(".kts")
-        || lower.ends_with(".xml")
-    {
+    if lower.ends_with(".java") || lower.ends_with(".kt") || lower.ends_with(".kts") {
         return true;
+    }
+    if lower.ends_with(".xml") {
+        return !is_non_spring_xml_path(path);
     }
     is_spring_config_path(path)
 }
@@ -234,104 +333,272 @@ pub fn parse_file(path: &str, language: &str, text: &str) -> FileFacts {
     }
 }
 
-pub fn scan_project(
-    cache: &mut ProjectCache,
-    project: &Project,
-    active_profile: Option<&str>,
-    show_task: bool,
-    force: bool,
-) {
-    let Ok(root) = project.root() else {
-        return;
-    };
-    let mut task = if show_task {
-        Some(host::begin_task("Indexing Spring project…", true))
-    } else {
-        None
-    };
+fn find_files_globs(project: &Project, globs: &[&str], limit: u32) -> (Vec<String>, bool) {
+    let mut seen = BTreeSet::new();
+    let mut hit_limit = false;
+    for &g in globs {
+        if let Ok(found) = project.find_files(g, limit) {
+            if found.len() >= limit as usize {
+                hit_limit = true;
+            }
+            for p in found {
+                if !is_ignored_build_path(&p) {
+                    seen.insert(p);
+                }
+            }
+        }
+    }
+    (seen.into_iter().collect(), hit_limit)
+}
 
-    let globs = [
+fn find_config_files(project: &Project, limit: u32) -> (Vec<String>, bool) {
+    #[cfg(target_arch = "wasm32")]
+    let globs: &[&str] = &["**/{application,bootstrap}*.{yml,yaml,properties}"];
+    #[cfg(not(target_arch = "wasm32"))]
+    let globs: &[&str] = &[
         "**/application*.yml",
         "**/application*.yaml",
         "**/application*.properties",
         "**/bootstrap*.yml",
         "**/bootstrap*.yaml",
         "**/bootstrap*.properties",
-        "**/*Context*.xml",
-        "**/*context*.xml",
-        "**/*beans*.xml",
-        "**/*.java",
-        "**/*.kt",
     ];
+    find_files_globs(project, globs, limit)
+}
+
+fn find_spring_xml_files(project: &Project, limit: u32) -> (Vec<String>, bool) {
+    #[cfg(target_arch = "wasm32")]
+    let globs: &[&str] = &["**/*{Context,context,beans}*.xml"];
+    #[cfg(not(target_arch = "wasm32"))]
+    let globs: &[&str] = &["**/*Context*.xml", "**/*context*.xml", "**/*beans*.xml"];
+    find_files_globs(project, globs, limit)
+}
+
+fn find_metadata_files(project: &Project, limit: u32) -> Vec<String> {
+    #[cfg(target_arch = "wasm32")]
+    let globs: &[&str] = &["**/META-INF/{spring,additional-spring}-configuration-metadata.json"];
+    #[cfg(not(target_arch = "wasm32"))]
+    let globs: &[&str] = &[
+        "**/META-INF/spring-configuration-metadata.json",
+        "**/META-INF/additional-spring-configuration-metadata.json",
+    ];
+    find_files_globs(project, globs, limit).0
+}
+
+/// Fast Tier-1 bootstrap for editor providers: reads only Spring Boot config files (`application*`/`bootstrap*`)
+/// without scanning 100k+ JVM files in the workspace.
+pub fn bootstrap_config_files(cache: &mut ProjectCache, project: &Project) {
+    let Ok(root) = project.root() else {
+        return;
+    };
+    if cache
+        .projects
+        .get(&root)
+        .is_some_and(|m| m.scanned || m.config_bootstrapped)
+    {
+        return;
+    }
+    let (cfg_paths, _) = find_config_files(project, 64);
+    for p in cfg_paths {
+        if !is_spring_config_path(&p) {
+            continue;
+        }
+        let already = cache
+            .projects
+            .get(&root)
+            .is_some_and(|m| m.file_hashes.contains_key(&p));
+        if already {
+            continue;
+        }
+        if let Ok(text) = project.read_file(&p)
+            && text.len() <= 256 * 1024
+        {
+            let lang = detect_language_from_path(&p);
+            let hash = content_hash(&text);
+            let parsed = parse_file(&p, lang, &text);
+            cache.insert_file_facts(&root, &p, hash, parsed);
+        }
+    }
+    let model = cache.get_or_init(&root);
+    model.config_bootstrapped = true;
+}
+
+pub fn scan_project(
+    cache: &mut ProjectCache,
+    project: &Project,
+    _active_profile: Option<&str>,
+    show_task: bool,
+    force: bool,
+) {
+    let Ok(root) = project.root() else {
+        return;
+    };
+    let already_scanned = cache.projects.get(&root).is_some_and(|m| m.scanned);
+    let task = if show_task || !already_scanned {
+        Some(host::begin_task("Indexing Spring project…", true))
+    } else {
+        None
+    };
+    let scan_started = Instant::now();
 
     let mut candidate_paths = BTreeSet::new();
-    for g in globs {
-        if candidate_paths.len() >= MAX_TOTAL_SCAN_FILES {
-            break;
+    let mut truncated = false;
+
+    let (cfg_paths, cfg_hit) = find_config_files(project, MAX_CONFIG_XML_PER_GLOB);
+    truncated |= cfg_hit;
+    for p in cfg_paths {
+        candidate_paths.insert(p);
+    }
+
+    if let Some(t) = &task
+        && t.is_cancelled()
+    {
+        return;
+    }
+
+    let (xml_paths, xml_hit) = find_spring_xml_files(project, MAX_CONFIG_XML_PER_GLOB);
+    truncated |= xml_hit;
+    for p in xml_paths {
+        if !is_non_spring_xml_path(&p) {
+            candidate_paths.insert(p);
         }
-        if let Some(t) = &task
-            && t.is_cancelled()
+    }
+
+    if let Some(t) = &task
+        && t.is_cancelled()
+    {
+        return;
+    }
+
+    let search_query = TextQuery {
+        pattern: r"@(SpringBootApplication|Component|Service|Repository|Controller|RestController|Configuration|ConfigurationProperties|FeignClient|HttpExchange|Entity|Scheduled|EventListener|Query|NativeQuery)\b|RouterFunction|extends\s+[A-Za-z0-9_.]*Repository\b".to_owned(),
+        regex: true,
+        case_sensitive: true,
+        whole_word: false,
+        include: vec!["**/*.java".to_owned(), "**/*.kt".to_owned()],
+        exclude: vec![
+            "**/target/**".to_owned(),
+            "**/build/**".to_owned(),
+            "**/.git/**".to_owned(),
+            "**/node_modules/**".to_owned(),
+            "**/.idea/**".to_owned(),
+            "**/.gradle/**".to_owned(),
+            "**/.mvn/**".to_owned(),
+            "**/out/**".to_owned(),
+            "**/dist/**".to_owned(),
+            "**/generated/**".to_owned(),
+            "**/generated-sources/**".to_owned(),
+            "**/generated-test-sources/**".to_owned(),
+        ],
+    };
+
+    let mut used_search_text = false;
+    if let Ok(search_res) = project.search_text(&search_query, 10_000) {
+        if search_res.limit_hit {
+            truncated = true;
+        }
+        #[cfg(target_arch = "wasm32")]
         {
-            return;
+            used_search_text = true;
         }
-        if let Ok(found) = project.find_files(g, MAX_SCAN_FILES_PER_GLOB) {
-            for p in found {
-                if !is_ignored_build_path(&p) {
-                    candidate_paths.insert(p);
-                    if candidate_paths.len() >= MAX_TOTAL_SCAN_FILES {
-                        break;
+        #[cfg(not(target_arch = "wasm32"))]
+        if !search_res.matches.is_empty() {
+            used_search_text = true;
+        }
+        for m in search_res.matches {
+            if candidate_paths.len() >= MAX_TOTAL_SCAN_FILES {
+                truncated = true;
+                break;
+            }
+            if !is_ignored_build_path(&m.location.path) {
+                candidate_paths.insert(m.location.path);
+            }
+        }
+    }
+
+    if !used_search_text {
+        #[cfg(target_arch = "wasm32")]
+        let jvm_tiers: &[(&str, u32)] = &[
+            ("**/src/main/**/*.{java,kt}", MAX_MAIN_JVM_PER_GLOB),
+            ("**/*.{java,kt}", MAX_FALLBACK_JVM_PER_GLOB),
+        ];
+        #[cfg(not(target_arch = "wasm32"))]
+        let jvm_tiers: &[(&str, u32)] = &[
+            ("**/src/main/**/*.java", MAX_MAIN_JVM_PER_GLOB),
+            ("**/src/main/**/*.kt", MAX_MAIN_JVM_PER_GLOB),
+            ("**/*.java", MAX_FALLBACK_JVM_PER_GLOB),
+            ("**/*.kt", MAX_FALLBACK_JVM_PER_GLOB),
+        ];
+
+        for &(g, limit) in jvm_tiers {
+            if candidate_paths.len() >= MAX_TOTAL_SCAN_FILES {
+                truncated = true;
+                break;
+            }
+            if let Some(t) = &task
+                && t.is_cancelled()
+            {
+                return;
+            }
+            if let Ok(found) = project.find_files(g, limit) {
+                if found.len() >= limit as usize {
+                    truncated = true;
+                }
+                for p in found {
+                    if !is_ignored_build_path(&p) {
+                        candidate_paths.insert(p);
+                        if candidate_paths.len() >= MAX_TOTAL_SCAN_FILES {
+                            truncated = true;
+                            break;
+                        }
                     }
                 }
             }
         }
     }
 
-    // Reuse cached FileFacts in place. Cloning the whole model here made every deferred
-    // rescan temporarily double its memory and copy every parsed bean/endpoint/config entry.
-    let pending_count = if force {
-        candidate_paths.len()
-    } else {
-        candidate_paths
-            .iter()
-            .filter(|path| {
-                cache
-                    .projects
-                    .get(&root)
-                    .is_none_or(|model| !model.files.contains_key(path.as_str()))
-            })
-            .count()
-    };
-
-    if task.is_none() && pending_count > AUTO_TASK_THRESHOLD {
-        task = Some(host::begin_task("Indexing Spring project…", true));
-    }
-
     let total = candidate_paths.len() as u32;
-    let mut new_files = BTreeMap::new();
+    let mut new_files: BTreeMap<String, FileFacts> = BTreeMap::new();
     let mut new_hashes = HashMap::new();
+    let mut scan_partial = false;
     for (idx_i, p) in candidate_paths.iter().enumerate() {
-        if let Some(t) = &task {
-            if idx_i % 5 == 0 && t.is_cancelled() {
+        if idx_i % 16 == 0 {
+            if let Some(t) = &task
+                && t.is_cancelled()
+            {
                 let model = cache.get_or_init(&root);
                 for (fp, facts) in new_files {
-                    model.files.insert(fp, facts);
+                    if !facts.is_empty() {
+                        model.files.insert(fp, facts);
+                    }
                 }
                 for (hp, h) in new_hashes {
-                    model.file_hashes.insert(hp, h);
+                    if model.file_hashes.len() < MAX_EMPTY_FILE_HASHES
+                        || model.file_hashes.contains_key(&hp)
+                    {
+                        model.file_hashes.insert(hp, h);
+                    }
                 }
                 model.scanned = false;
                 model.graph_dirty = true;
                 return;
             }
-            if idx_i % 10 == 0 {
-                t.report(idx_i as u32, Some(total), Some(p));
+            if scan_started.elapsed() >= Duration::from_millis(MAX_SCAN_DURATION_MS) {
+                scan_partial = true;
+                truncated = true;
+                break;
             }
+        }
+        if let Some(t) = &task
+            && idx_i % 25 == 0
+        {
+            t.report(idx_i as u32, Some(total), Some(p));
         }
         if !force
             && cache
                 .projects
                 .get(&root)
-                .is_some_and(|model| model.files.contains_key(p))
+                .is_some_and(|model| model.file_hashes.contains_key(p))
         {
             continue;
         }
@@ -340,7 +607,10 @@ pub fn scan_project(
         {
             let lang = detect_language_from_path(p);
             new_hashes.insert(p.clone(), content_hash(&text));
-            new_files.insert(p.clone(), parse_file(p, lang, &text));
+            let parsed = parse_file(p, lang, &text);
+            if !parsed.is_empty() {
+                new_files.insert(p.clone(), parsed);
+            }
         }
     }
 
@@ -356,35 +626,61 @@ pub fn scan_project(
         return;
     }
     let custom_metadata = load_project_metadata(project);
+    let generation = project.generation().ok();
 
     let model = cache.get_or_init(&root);
     if force {
         model.files.clear();
         model.file_hashes.clear();
-    } else {
+    } else if !truncated {
         model.files.retain(|path, _| candidate_paths.contains(path));
         model
             .file_hashes
             .retain(|path, _| candidate_paths.contains(path));
     }
     model.files.extend(new_files);
-    model.file_hashes.extend(new_hashes);
+    for (hp, h) in new_hashes {
+        if model.file_hashes.len() < MAX_EMPTY_FILE_HASHES
+            || model.file_hashes.contains_key(&hp)
+            || model.files.contains_key(&hp)
+        {
+            model.file_hashes.insert(hp, h);
+        }
+    }
     model.starters = starters;
     model.custom_metadata = custom_metadata;
     model.scanned = true;
+    model.config_bootstrapped = true;
+    model.scan_partial = scan_partial || truncated;
+    model.last_generation = generation;
     model.graph_dirty = true;
-    model.ensure_bean_graph(active_profile);
+    model.config_rev = model.config_rev.wrapping_add(1);
+    model.metadata_rev = model.metadata_rev.wrapping_add(1);
 
     if let Some(t) = &task {
         t.report(total, Some(total), Some("Spring index ready"));
     }
 }
 
-fn is_ignored_build_path(path: &str) -> bool {
-    path.contains("/target/")
-        || path.contains("/build/")
-        || path.contains("/.git/")
-        || path.contains("/node_modules/")
+pub(crate) fn is_ignored_build_path(path: &str) -> bool {
+    let norm = if path.contains('\\') {
+        std::borrow::Cow::Owned(path.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    };
+    let s = norm.as_ref();
+    s.contains("/target/")
+        || s.contains("/build/")
+        || s.contains("/.git/")
+        || s.contains("/node_modules/")
+        || s.contains("/.idea/")
+        || s.contains("/.gradle/")
+        || s.contains("/.mvn/")
+        || s.contains("/out/")
+        || s.contains("/dist/")
+        || s.contains("/generated/")
+        || s.contains("/generated-sources/")
+        || s.contains("/generated-test-sources/")
 }
 
 pub fn detect_starters(project: &Project) -> ActiveStarters {
@@ -523,14 +819,14 @@ fn apply_build_text_heuristics(s: &mut ActiveStarters, text: &str) {
 
 fn load_project_metadata(project: &Project) -> Vec<PropMeta> {
     let mut out = Vec::new();
-    for g in [
-        "**/META-INF/spring-configuration-metadata.json",
-        "**/META-INF/additional-spring-configuration-metadata.json",
-    ] {
-        if let Ok(files) = project.find_files(g, 32) {
-            for f in files {
-                if let Ok(text) = project.read_file(&f) {
-                    out.extend(parse_metadata_json(&text));
+    let mut seen_names = HashSet::new();
+    for f in find_metadata_files(project, 32) {
+        if let Ok(text) = project.read_file(&f)
+            && text.len() <= MAX_METADATA_FILE_BYTES
+        {
+            for item in parse_metadata_json(&text) {
+                if seen_names.insert(item.name.clone()) {
+                    out.push(item);
                 }
             }
         }
@@ -715,26 +1011,24 @@ pub fn compute_bean_graph(
     active_profile: Option<&str>,
 ) -> (Vec<BeanGraphEdge>, Vec<Vec<String>>) {
     let bean_idx = BeanLookupIndex::build(model, active_profile);
-    let mut adj: HashMap<String, Vec<String>> = HashMap::new();
+    let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut edges = Vec::new();
-    let mut owner_map: HashMap<String, String> = HashMap::new();
+    let mut owner_map: HashMap<&str, &str> = HashMap::new();
 
     for b in model.files.values().flat_map(|f| f.beans.iter()) {
         if bean_matches_profile(b, active_profile) {
+            owner_map.entry(b.name.as_str()).or_insert(b.id.as_str());
             owner_map
-                .entry(b.name.clone())
-                .or_insert_with(|| b.id.clone());
-            owner_map
-                .entry(b.class_name.clone())
-                .or_insert_with(|| b.id.clone());
+                .entry(b.class_name.as_str())
+                .or_insert(b.id.as_str());
         }
     }
 
     for inj in model.files.values().flat_map(|f| f.injections.iter()) {
         let from_id = owner_map
-            .get(&inj.owner_bean)
-            .or_else(|| owner_map.get(&inj.owner_class))
-            .cloned();
+            .get(inj.owner_bean.as_str())
+            .or_else(|| owner_map.get(inj.owner_class.as_str()))
+            .copied();
         let Some(from_id) = from_id else {
             continue;
         };
@@ -743,11 +1037,11 @@ pub fn compute_bean_graph(
             if t.bean_id == from_id {
                 continue;
             }
-            adj.entry(from_id.clone())
-                .or_default()
-                .push(t.bean_id.clone());
+            if let Some(target_bean) = bean_idx.bean_by_id(&t.bean_id) {
+                adj.entry(from_id).or_default().push(target_bean.id.as_str());
+            }
             edges.push(BeanGraphEdge {
-                from_id: from_id.clone(),
+                from_id: from_id.to_owned(),
                 to_id: t.bean_id,
                 label: inj.field_or_param_name.clone(),
                 is_cycle: false,
@@ -755,70 +1049,65 @@ pub fn compute_bean_graph(
         }
     }
 
-    // DFS cycle detection
-    let mut state: HashMap<String, u8> = HashMap::new(); // 0=unvisited, 1=visiting, 2=done
-    let mut stack = Vec::new();
-    let mut cycles = Vec::new();
-    let mut cycle_edge_pairs = BTreeSet::new();
+    // Iterative DFS cycle detection (zero-clone & stack-safe for arbitrary graph depths)
+    let mut state: HashMap<&str, u8> = HashMap::with_capacity(adj.len()); // 0=unvisited, 1=visiting, 2=done
+    let mut stack: Vec<&str> = Vec::new();
+    let mut iter_stack: Vec<(&str, usize)> = Vec::new();
+    let mut cycles: Vec<Vec<String>> = Vec::new();
+    let mut cycle_edge_pairs: HashSet<(&str, &str)> = HashSet::new();
 
-    let mut nodes: Vec<String> = adj.keys().cloned().collect();
-    nodes.sort();
+    let mut nodes: Vec<&str> = adj.keys().copied().collect();
+    nodes.sort_unstable();
     for node in nodes {
-        if !state.contains_key(&node) {
-            dfs_cycle(
-                &node,
-                &adj,
-                &mut state,
-                &mut stack,
-                &mut cycles,
-                &mut cycle_edge_pairs,
-            );
+        if state.contains_key(node) {
+            continue;
+        }
+        state.insert(node, 1);
+        stack.push(node);
+        iter_stack.push((node, 0));
+        while let Some((u, idx)) = iter_stack.last_mut() {
+            let neighbors = adj.get(*u).map_or(&[][..], Vec::as_slice);
+            if *idx < neighbors.len() {
+                let v = neighbors[*idx];
+                *idx += 1;
+                match state.get(v).copied().unwrap_or(0) {
+                    0 => {
+                        state.insert(v, 1);
+                        stack.push(v);
+                        iter_stack.push((v, 0));
+                    }
+                    1 => {
+                        if let Some(pos) = stack.iter().position(|&x| x == v) {
+                            let slice = &stack[pos..];
+                            for w in slice.windows(2) {
+                                cycle_edge_pairs.insert((w[0], w[1]));
+                            }
+                            if let Some(&last) = slice.last() {
+                                cycle_edge_pairs.insert((last, slice[0]));
+                            }
+                            if cycles.len() < 32 {
+                                cycles.push(slice.iter().map(|s| (*s).to_owned()).collect());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            } else if let Some((finished, _)) = iter_stack.pop() {
+                stack.pop();
+                state.insert(finished, 2);
+            }
         }
     }
 
-    for e in &mut edges {
-        if cycle_edge_pairs.contains(&(e.from_id.clone(), e.to_id.clone())) {
-            e.is_cycle = true;
+    if !cycle_edge_pairs.is_empty() {
+        for e in &mut edges {
+            if cycle_edge_pairs.contains(&(e.from_id.as_str(), e.to_id.as_str())) {
+                e.is_cycle = true;
+            }
         }
     }
 
     (edges, cycles)
-}
-
-fn dfs_cycle(
-    u: &str,
-    adj: &HashMap<String, Vec<String>>,
-    state: &mut HashMap<String, u8>,
-    stack: &mut Vec<String>,
-    cycles: &mut Vec<Vec<String>>,
-    cycle_edges: &mut BTreeSet<(String, String)>,
-) {
-    state.insert(u.to_owned(), 1);
-    stack.push(u.to_owned());
-    if let Some(neighbors) = adj.get(u) {
-        for v in neighbors {
-            match state.get(v).copied().unwrap_or(0) {
-                0 => dfs_cycle(v, adj, state, stack, cycles, cycle_edges),
-                1 => {
-                    if let Some(pos) = stack.iter().position(|x| x == v) {
-                        let cyc: Vec<String> = stack[pos..].to_vec();
-                        for w in cyc.windows(2) {
-                            cycle_edges.insert((w[0].clone(), w[1].clone()));
-                        }
-                        if let Some(last) = cyc.last() {
-                            cycle_edges.insert((last.clone(), cyc[0].clone()));
-                        }
-                        if cycles.len() < 32 {
-                            cycles.push(cyc);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    stack.pop();
-    state.insert(u.to_owned(), 2);
 }
 
 /// Builds `DocumentIndexer` edges for cross-file navigation, Find Usages & Rename, and Gutter Markers.
@@ -829,9 +1118,10 @@ pub fn build_document_index_edges(doc: &IndexDoc, root: &str, cache: &mut Projec
     }
     let lang = detect_language_from_path(&doc.path);
     let hash = content_hash(&doc.text);
-    let cached_hit = cache.projects.get(root).is_some_and(|m| {
-        m.file_hashes.get(&doc.path) == Some(&hash) && m.files.contains_key(&doc.path)
-    });
+    let cached_hit = cache
+        .projects
+        .get(root)
+        .is_some_and(|m| m.file_hashes.get(&doc.path) == Some(&hash));
     if !cached_hit {
         let parsed = parse_file(&doc.path, lang, &doc.text);
         cache.insert_file_facts(root, &doc.path, hash, parsed);
@@ -846,8 +1136,13 @@ pub fn build_document_index_edges(doc: &IndexDoc, root: &str, cache: &mut Projec
 
     let mut edges = Edges::default();
 
-    let emit_java_bean_markers =
-        !matches!(lang, "java") || openidea_plugin::host::setting_bool("showJavaBeanGutterMarkers").unwrap_or(false);
+    let emit_java_bean_markers = if matches!(lang, "java")
+        && (!facts.beans.is_empty() || !facts.injections.is_empty())
+    {
+        openidea_plugin::host::setting_bool("showJavaBeanGutterMarkers").unwrap_or(false)
+    } else {
+        !matches!(lang, "java")
+    };
 
     // 1. Beans & interfaces -> bean-def#<Type>, bean-def#<name>, and optional bean-inject# markers
     for b in &facts.beans {
@@ -1143,5 +1438,162 @@ mod tests {
 
         let webflux = "class R { RouterFunction<?> f() { return route().GET(\"/hi\", r -> null).build(); } }\n";
         assert_eq!(parse_file("/p/R.java", "java", webflux).endpoints.len(), 1);
+    }
+
+    #[test]
+    fn model_for_doc_ignores_non_spring_paths_without_panicking() {
+        let mut cache = ProjectCache::default();
+        assert!(
+            cache
+                .model_for_doc("/p/docker-compose.yml", "yaml", "services:\n  db:\n    image: postgres\n", None)
+                .is_none()
+        );
+        assert!(
+            cache
+                .model_for_doc("/p/gradle.properties", "properties", "org.gradle.daemon=true\n", None)
+                .is_none()
+        );
+        assert!(
+            cache
+                .model_for_doc_with_graph("Untitled-1", "yaml", "foo: bar\n", None)
+                .is_none()
+        );
+        assert!(cache.projects.is_empty());
+    }
+
+    #[test]
+    fn empty_pojo_pruning_and_structural_graph_dirty_check() {
+        let mut cache = ProjectCache::default();
+        let pojo_path = "/p/src/main/java/com/example/UserDto.java";
+        let pojo_src = "package com.example;\npublic class UserDto { private String name; }\n";
+        cache.update_file_lazy("/p", pojo_path, "java", pojo_src);
+
+        {
+            let m = cache.projects.get("/p").expect("project created");
+            assert!(
+                m.file_hashes.contains_key(pojo_path),
+                "hash should be retained for empty POJO"
+            );
+            assert!(
+                !m.files.contains_key(pojo_path),
+                "empty POJO FileFacts should be pruned from files map"
+            );
+            assert!(!m.graph_dirty);
+        }
+
+        // Second call with identical text should hit file_hashes cache cleanly
+        cache.update_file_lazy("/p", pojo_path, "java", pojo_src);
+        assert!(!cache.projects.get("/p").unwrap().files.contains_key(pojo_path));
+
+        // Bean file: comment/line edit must NOT mark bean graph dirty, whereas adding @Autowired DOES
+        let svc_path = "/p/src/main/java/com/example/OrderSvc.java";
+        cache.update_file(
+            "/p",
+            svc_path,
+            "java",
+            "@Service\npublic class OrderSvc {\n  public void ping() {}\n}\n",
+            None,
+        );
+        assert!(!cache.projects.get("/p").unwrap().graph_dirty);
+
+        cache.update_file_lazy(
+            "/p",
+            svc_path,
+            "java",
+            "@Service\npublic class OrderSvc {\n  public void ping() { /* edited body */ int x = 1; }\n}\n",
+        );
+        assert!(
+            !cache.projects.get("/p").unwrap().graph_dirty,
+            "method-body/comment change should keep bean graph clean"
+        );
+
+        cache.update_file_lazy(
+            "/p",
+            svc_path,
+            "java",
+            "@Service\npublic class OrderSvc {\n  @Autowired Repo repo;\n}\n",
+        );
+        assert!(
+            cache.projects.get("/p").unwrap().graph_dirty,
+            "adding an @Autowired field must mark bean graph dirty"
+        );
+    }
+
+    /// Run explicitly with `cargo test scale_100k_files_benchmark -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "performance benchmark"]
+    fn scale_100k_files_benchmark() {
+        let mut cache = ProjectCache::default();
+        let started = Instant::now();
+
+        let pojo_src = "package com.example.dto;\nimport lombok.Data;\n@Data\npublic class UserDto {\n    private String cacheKey;\n    @Override public String toString() { return getValue(); }\n    public String getValue() { return \"ok\"; }\n}\n";
+        let pom_src = "<project><properties><java.version>${project.version}</java.version></properties></project>";
+        let yml_non_spring = "services:\n  api:\n    image: app:latest\n";
+
+        // 1. 80,000 Java POJOs
+        for i in 0..80_000usize {
+            let path = format!("/mono/mod{}/src/main/java/com/example/dto/Dto{i}.java", i % 50);
+            if should_index_path(&path) {
+                cache.update_file_lazy("/mono", &path, "java", pojo_src);
+            }
+        }
+
+        // 2. 15,000 non-Spring XML / build / JS / JSON files
+        for i in 0..15_000usize {
+            let path = match i % 4 {
+                0 => format!("/mono/mod{}/pom.xml", i % 50),
+                1 => format!("/mono/mod{}/src/main/resources/mapper/M{i}.xml", i % 50),
+                2 => format!("/mono/frontend/src/file{i}.ts"),
+                _ => format!("/mono/mod{}/target/generated/Gen{i}.java", i % 50),
+            };
+            if should_index_path(&path) {
+                let lang = detect_language_from_path(&path);
+                let text = if lang == "xml" { pom_src } else { pojo_src };
+                cache.update_file_lazy("/mono", &path, lang, text);
+            }
+        }
+
+        // 3. 3,000 non-Spring YAML/properties files
+        for i in 0..3_000usize {
+            let path = format!("/mono/k8s/deploy-{i}.yml");
+            if should_index_path(&path) {
+                cache.update_file_lazy("/mono", &path, "yaml", yml_non_spring);
+            }
+        }
+
+        // 4. 2,000 real Spring files (Beans, Controllers, Repositories, Configs)
+        for i in 0..2_000usize {
+            let (path, lang, src) = if i < 10 {
+                (
+                    format!("/mono/svc{i}/src/main/resources/application.yml"),
+                    "yaml",
+                    "server:\n  port: 8080\nspring:\n  application:\n    name: demo\n".to_owned(),
+                )
+            } else {
+                let next = 10 + ((i + 1) % 1990);
+                (
+                    format!("/mono/mod{}/src/main/java/com/example/Svc{i}.java", i % 50),
+                    "java",
+                    format!(
+                        "@Service\npublic class Svc{i} {{\n    @Autowired Svc{next} next;\n}}\n"
+                    ),
+                )
+            };
+            if should_index_path(&path) {
+                cache.update_file_lazy("/mono", &path, lang, &src);
+            }
+        }
+
+        let model = cache.projects.get_mut("/mono").expect("mono model");
+        model.ensure_bean_graph(None);
+        let elapsed = started.elapsed();
+        eprintln!(
+            "100k-file pipeline: elapsed={elapsed:?}, files={}, file_hashes={}, edges={}",
+            model.files.len(),
+            model.file_hashes.len(),
+            model.bean_edges.len()
+        );
+        assert!(model.files.len() <= 2_050);
+        assert!(model.file_hashes.len() <= MAX_EMPTY_FILE_HASHES + 2_050);
     }
 }

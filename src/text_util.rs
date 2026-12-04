@@ -412,6 +412,74 @@ pub fn levenshtein(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
+pub fn levenshtein_bounded(a: &str, b: &str, max_dist: usize) -> Option<usize> {
+    if a.is_ascii() && b.is_ascii() {
+        let ab = a.as_bytes();
+        let bb = b.as_bytes();
+        if ab.len().abs_diff(bb.len()) > max_dist {
+            return None;
+        }
+        if ab.is_empty() {
+            return Some(bb.len());
+        }
+        if bb.is_empty() {
+            return Some(ab.len());
+        }
+        let mut prev: Vec<usize> = (0..=bb.len()).collect();
+        let mut curr = vec![0; bb.len() + 1];
+        for (i, &ca) in ab.iter().enumerate() {
+            curr[0] = i + 1;
+            let mut row_min = curr[0];
+            for (j, &cb) in bb.iter().enumerate() {
+                let cost = usize::from(ca != cb);
+                let val = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+                curr[j + 1] = val;
+                if val < row_min {
+                    row_min = val;
+                }
+            }
+            if row_min > max_dist {
+                return None;
+            }
+            std::mem::swap(&mut prev, &mut curr);
+        }
+        let dist = prev[bb.len()];
+        return (dist <= max_dist).then_some(dist);
+    }
+
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    if a_chars.len().abs_diff(b_chars.len()) > max_dist {
+        return None;
+    }
+    if a_chars.is_empty() {
+        return Some(b_chars.len());
+    }
+    if b_chars.is_empty() {
+        return Some(a_chars.len());
+    }
+    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
+    let mut curr = vec![0; b_chars.len() + 1];
+    for (i, &ca) in a_chars.iter().enumerate() {
+        curr[0] = i + 1;
+        let mut row_min = curr[0];
+        for (j, &cb) in b_chars.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            let val = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+            curr[j + 1] = val;
+            if val < row_min {
+                row_min = val;
+            }
+        }
+        if row_min > max_dist {
+            return None;
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    let dist = prev[b_chars.len()];
+    (dist <= max_dist).then_some(dist)
+}
+
 pub fn is_sensitive_key(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
     [
@@ -601,5 +669,15 @@ mod tests {
         ));
         assert!(profile_expression_matches("dev,prod", Some("prod")));
         assert!(!profile_expression_matches("dev &", Some("dev")));
+    }
+
+    #[test]
+    fn bounded_levenshtein_matches_within_limit_and_rejects_far_strings() {
+        assert_eq!(levenshtein_bounded("server.port", "server.port", 3), Some(0));
+        assert_eq!(levenshtein_bounded("server.prot", "server.port", 3), Some(2));
+        assert_eq!(levenshtein_bounded("server.port", "spring.datasource.url", 3), None);
+        assert_eq!(levenshtein_bounded("abc", "abcdefg", 3), None);
+        assert_eq!(levenshtein_bounded("配置a", "配置b", 2), Some(1));
+        assert_eq!(levenshtein_bounded("配置", "完全不相同", 2), None);
     }
 }

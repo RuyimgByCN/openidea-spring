@@ -1,3 +1,10 @@
+## 0.2.1（适配 OpenIDEA API 1.21）
+
+- 修复打开非 Spring 的 YAML、`.properties` 或未命名文件时 `ProjectCache::model_for_doc` 触发 `expect("inserted above")` panic 并导致并发导航索引失败的问题。
+- 新增面向 10 万文件工作区的两级索引机制：编辑器 Provider 仅执行轻量配置文件引导，避免同步全量扫描超时；打开面板或全量命令时利用宿主原生多线程 `project.search_text`、合并花括号 glob、后台任务 Fuel 自动续充及 12 秒扫描时间预算完成索引。
+- 将 Java/Kotlin 预过滤重写为单遍 `@` 注解扫描，直接跳过 `pom.xml`/`logback*`/`*Mapper.xml` 等非 Spring XML，裁剪空 POJO 缓存并限制 `file_hashes` 上限，新增 Bean 依赖图结构化脏检查、迭代式 DFS 环检测、版本号缓存 `MetadataIndex`/`EffectiveProperties`、O(1) 实体索引校验及 `webview_ready` 快照门控。
+- 优化 WebView 前端性能：大图自动切换至 80 节点焦点局部依赖图、SVG 平移缩放与节点渲染隔离、`useDeferredValue` 防抖筛选以及全标签页分页加载。
+
 ## 0.2.0（适配 OpenIDEA API 1.21）
 
 - 升级插件清单与 SDK 至 OpenIDEA API 1.21（`engines.openidea = "^1.21"`）。

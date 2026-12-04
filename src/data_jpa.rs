@@ -1,6 +1,7 @@
 use crate::model::{EntityDef, QuerySite, RepositoryDef, RepositoryMethod};
 use crate::text_util::{LineIndex, to_lower_camel_case};
 use openidea_plugin::{DatabaseTableSchema, Range};
+use std::collections::HashMap;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DerivedPredicate {
@@ -356,6 +357,16 @@ pub fn validate_repository_method(
     method: &RepositoryMethod,
     entities: &[&EntityDef],
 ) -> Vec<String> {
+    let entities_by_name: HashMap<&str, &EntityDef> =
+        entities.iter().map(|e| (e.name.as_str(), *e)).collect();
+    validate_repository_method_indexed(repo, method, &entities_by_name)
+}
+
+pub fn validate_repository_method_indexed(
+    repo: &RepositoryDef,
+    method: &RepositoryMethod,
+    entities_by_name: &HashMap<&str, &EntityDef>,
+) -> Vec<String> {
     let mut errors = Vec::new();
     if let Some(q) = &method.query {
         let bindable_count = count_bindable_method_params(method);
@@ -390,9 +401,9 @@ pub fn validate_repository_method(
         ));
     }
 
-    if let Some(entity) = entities.iter().find(|e| e.name == repo.entity_type) {
+    if let Some(&entity) = entities_by_name.get(repo.entity_type.as_str()) {
         for pred in &ast.predicates {
-            if !entity_has_path(entity, &pred.field_path, entities) {
+            if !entity_has_path(entity, &pred.field_path, entities_by_name) {
                 errors.push(format!(
                     "Cannot resolve property `{}` on entity `{}` in `{}.{}`",
                     pred.field_path.join("."),
@@ -403,7 +414,7 @@ pub fn validate_repository_method(
             }
         }
         for (ord_path, _) in &ast.order_by {
-            if !entity_has_path(entity, ord_path, entities) {
+            if !entity_has_path(entity, ord_path, entities_by_name) {
                 errors.push(format!(
                     "Cannot resolve OrderBy property `{}` on entity `{}` in `{}.{}`",
                     ord_path.join("."),
@@ -418,12 +429,16 @@ pub fn validate_repository_method(
     errors
 }
 
-fn entity_has_path(entity: &EntityDef, path: &[String], all_entities: &[&EntityDef]) -> bool {
+fn entity_has_path(
+    entity: &EntityDef,
+    path: &[String],
+    entities_by_name: &HashMap<&str, &EntityDef>,
+) -> bool {
     if path.is_empty() {
         return false;
     }
     let first = &path[0];
-    let Some(field) = find_field_with_super(entity, first, all_entities, 0) else {
+    let Some(field) = find_field_with_super(entity, first, entities_by_name, 0) else {
         return false;
     };
     if path.len() == 1 {
@@ -431,8 +446,8 @@ fn entity_has_path(entity: &EntityDef, path: &[String], all_entities: &[&EntityD
     }
     let nested_type = field.type_name.split('<').next().unwrap_or(&field.type_name).trim();
     let simple = nested_type.rsplit('.').next().unwrap_or(nested_type);
-    if let Some(target_entity) = all_entities.iter().find(|e| e.name == simple) {
-        entity_has_path(target_entity, &path[1..], all_entities)
+    if let Some(&target_entity) = entities_by_name.get(simple) {
+        entity_has_path(target_entity, &path[1..], entities_by_name)
     } else {
         // Unresolved external embedded/JPA type — do not false-positive
         true
@@ -442,7 +457,7 @@ fn entity_has_path(entity: &EntityDef, path: &[String], all_entities: &[&EntityD
 fn find_field_with_super<'a>(
     entity: &'a EntityDef,
     field_name: &str,
-    all_entities: &[&'a EntityDef],
+    entities_by_name: &HashMap<&str, &'a EntityDef>,
     depth: usize,
 ) -> Option<&'a crate::model::EntityField> {
     if depth > 6 {
@@ -452,9 +467,9 @@ fn find_field_with_super<'a>(
         return Some(f);
     }
     if let Some(sup) = &entity.superclass
-        && let Some(sup_entity) = all_entities.iter().find(|e| e.name == *sup)
+        && let Some(&sup_entity) = entities_by_name.get(sup.as_str())
     {
-        return find_field_with_super(sup_entity, field_name, all_entities, depth + 1);
+        return find_field_with_super(sup_entity, field_name, entities_by_name, depth + 1);
     }
     None
 }

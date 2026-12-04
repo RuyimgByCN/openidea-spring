@@ -1,8 +1,9 @@
 use crate::model::ConfigPropClass;
-use crate::text_util::{levenshtein, normalize_relaxed_key};
+use crate::text_util::{levenshtein_bounded, normalize_relaxed_key};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::OnceLock;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -52,6 +53,15 @@ fn dep(name: &str, type_name: &str, replacement: &str, description: &str) -> Pro
 }
 
 pub fn builtin_metadata() -> Vec<PropMeta> {
+    builtin_metadata_slice().to_vec()
+}
+
+pub fn builtin_metadata_slice() -> &'static [PropMeta] {
+    static BUILTIN: OnceLock<Vec<PropMeta>> = OnceLock::new();
+    BUILTIN.get_or_init(build_builtin_metadata).as_slice()
+}
+
+fn build_builtin_metadata() -> Vec<PropMeta> {
     vec![
         // Server
         p("server.port", "java.lang.Integer", Some("8080"), "Server HTTP port.", &[]),
@@ -320,22 +330,32 @@ pub fn parse_metadata_json(text: &str) -> Vec<PropMeta> {
     out
 }
 
+#[derive(Debug)]
 pub struct MetadataIndex {
-    by_relaxed: BTreeMap<String, PropMeta>,
-    by_name: BTreeMap<String, PropMeta>,
+    builtin: &'static [PropMeta],
+    extra: Vec<PropMeta>,
+    by_relaxed: HashMap<String, usize>,
+    by_name: BTreeMap<String, usize>,
 }
 
 impl MetadataIndex {
     pub fn build(custom: &[PropMeta], classes: &[&ConfigPropClass]) -> Self {
-        let mut by_relaxed = BTreeMap::new();
+        let builtin = builtin_metadata_slice();
+        let mut extra = Vec::with_capacity(
+            custom.len() + classes.iter().map(|c| c.fields.len()).sum::<usize>(),
+        );
+        let mut by_relaxed = HashMap::with_capacity(builtin.len() + custom.len());
         let mut by_name = BTreeMap::new();
-        for item in builtin_metadata() {
-            by_relaxed.insert(normalize_relaxed_key(&item.name), item.clone());
-            by_name.insert(item.name.clone(), item);
+
+        for (idx, item) in builtin.iter().enumerate() {
+            by_relaxed.insert(normalize_relaxed_key(&item.name), idx);
+            by_name.insert(item.name.clone(), idx);
         }
         for item in custom {
-            by_relaxed.insert(normalize_relaxed_key(&item.name), item.clone());
-            by_name.insert(item.name.clone(), item.clone());
+            let idx = builtin.len() + extra.len();
+            by_relaxed.insert(normalize_relaxed_key(&item.name), idx);
+            by_name.insert(item.name.clone(), idx);
+            extra.push(item.clone());
         }
         for cls in classes {
             for field in &cls.fields {
@@ -354,17 +374,34 @@ impl MetadataIndex {
                     replacement: None,
                     group: cls.prefix.clone(),
                 };
-                by_relaxed.insert(normalize_relaxed_key(&item.name), item.clone());
-                by_name.insert(item.name.clone(), item);
+                let idx = builtin.len() + extra.len();
+                by_relaxed.insert(normalize_relaxed_key(&item.name), idx);
+                by_name.insert(item.name.clone(), idx);
+                extra.push(item);
             }
         }
-        Self { by_relaxed, by_name }
+        Self {
+            builtin,
+            extra,
+            by_relaxed,
+            by_name,
+        }
+    }
+
+    #[inline]
+    fn meta_at(&self, idx: usize) -> &PropMeta {
+        if idx < self.builtin.len() {
+            &self.builtin[idx]
+        } else {
+            &self.extra[idx - self.builtin.len()]
+        }
     }
 
     pub fn get(&self, key: &str) -> Option<&PropMeta> {
         self.by_name
             .get(key)
             .or_else(|| self.by_relaxed.get(&normalize_relaxed_key(key)))
+            .map(|&idx| self.meta_at(idx))
     }
 
     pub fn is_known_dynamic_prefix(key: &str) -> bool {
@@ -381,20 +418,22 @@ impl MetadataIndex {
 
     pub fn suggest_similar(&self, key: &str) -> Option<&PropMeta> {
         let target = normalize_relaxed_key(key);
-        let mut best: Option<(usize, &PropMeta)> = None;
-        for (rk, meta) in &self.by_relaxed {
-            let d = levenshtein(&target, rk);
-            if d <= 3 && best.is_none_or(|(bd, _)| d < bd) {
-                best = Some((d, meta));
+        let mut best: Option<(usize, usize)> = None;
+        for (rk, &idx) in &self.by_relaxed {
+            if let Some(d) = levenshtein_bounded(&target, rk, 3)
+                && best.is_none_or(|(bd, _)| d < bd)
+            {
+                best = Some((d, idx));
             }
         }
-        best.map(|(_, m)| m)
+        best.map(|(_, idx)| self.meta_at(idx))
     }
 
     pub fn complete(&self, prefix: &str, limit: usize) -> Vec<&PropMeta> {
         let norm_prefix = prefix.trim().to_ascii_lowercase();
         let mut out = Vec::new();
-        for meta in self.by_name.values() {
+        for &idx in self.by_name.values() {
+            let meta = self.meta_at(idx);
             if norm_prefix.is_empty()
                 || meta.name.to_ascii_lowercase().starts_with(&norm_prefix)
                 || meta.name.to_ascii_lowercase().contains(&norm_prefix)
@@ -409,7 +448,7 @@ impl MetadataIndex {
     }
 
     pub fn all(&self) -> impl Iterator<Item = &PropMeta> {
-        self.by_name.values()
+        self.by_name.values().map(|&idx| self.meta_at(idx))
     }
 }
 

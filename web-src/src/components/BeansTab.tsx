@@ -1,7 +1,10 @@
-import { useDeferredValue, useMemo, useState } from "react";
-import { bridge, layoutBeanGraph } from "../bridge";
+import { useDeferredValue, useEffect, useMemo, useState } from "react";
+import { bridge, layoutBeanGraph, selectGraphSubset } from "../bridge";
 import type { Strings } from "../i18n";
 import type { BeanItem, ProjectSnapshot } from "../types";
+
+const GRAPH_NODE_CAP = 80;
+const BEAN_TABLE_STEP = 100;
 
 interface Props {
   snapshot: ProjectSnapshot;
@@ -24,6 +27,7 @@ export function BeansTab({ snapshot, t, focusedBeanId, onSelectBean }: Props) {
   const deferredQuery = useDeferredValue(query);
   const [stereotypeFilter, setStereotypeFilter] = useState("ALL");
   const [mode, setMode] = useState<"split" | "graph" | "table">("split");
+  const [visibleCount, setVisibleCount] = useState(BEAN_TABLE_STEP);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [dragOrigin, setDragOrigin] = useState<{ x: number; y: number } | null>(null);
@@ -44,17 +48,47 @@ export function BeansTab({ snapshot, t, focusedBeanId, onSelectBean }: Props) {
     });
   }, [snapshot.beans, deferredQuery, stereotypeFilter]);
 
+  useEffect(() => {
+    setVisibleCount(BEAN_TABLE_STEP);
+  }, [deferredQuery, stereotypeFilter]);
+
+  const visibleBeans = useMemo(
+    () => filteredBeans.slice(0, visibleCount),
+    [filteredBeans, visibleCount],
+  );
+
   const beanById = useMemo(
     () => new Map(snapshot.beans.map((bean) => [bean.id, bean])),
     [snapshot.beans],
+  );
+
+  const selectedBean: BeanItem | undefined = useMemo(
+    () =>
+      (focusedBeanId ? beanById.get(focusedBeanId) : undefined) ??
+      filteredBeans[0],
+    [beanById, filteredBeans, focusedBeanId],
+  );
+
+  const graphSubset = useMemo(
+    () =>
+      mode === "table"
+        ? { beans: [], truncated: false, totalCount: filteredBeans.length }
+        : selectGraphSubset(
+            filteredBeans,
+            snapshot.beanEdges,
+            snapshot.cycles,
+            selectedBean?.id ?? null,
+            GRAPH_NODE_CAP,
+          ),
+    [mode, filteredBeans, snapshot.beanEdges, snapshot.cycles, selectedBean?.id],
   );
 
   const layout = useMemo(
     () =>
       mode === "table"
         ? { nodes: [], edges: [], width: 400, height: 240 }
-        : layoutBeanGraph(filteredBeans, snapshot.beanEdges, snapshot.cycles),
-    [mode, filteredBeans, snapshot.beanEdges, snapshot.cycles],
+        : layoutBeanGraph(graphSubset.beans, snapshot.beanEdges, snapshot.cycles),
+    [mode, graphSubset.beans, snapshot.beanEdges, snapshot.cycles],
   );
 
   const nodePosById = useMemo(() => {
@@ -63,11 +97,103 @@ export function BeansTab({ snapshot, t, focusedBeanId, onSelectBean }: Props) {
     return map;
   }, [layout.nodes]);
 
-  const selectedBean: BeanItem | undefined = useMemo(
-    () =>
-      (focusedBeanId ? beanById.get(focusedBeanId) : undefined) ??
-      filteredBeans[0],
-    [beanById, filteredBeans, focusedBeanId],
+  const graphElements = useMemo(
+    () => (
+      <>
+        {layout.edges.map((e, i) => {
+          const from = nodePosById.get(e.fromId);
+          const to = nodePosById.get(e.toId);
+          if (!from || !to) return null;
+          const x1 = from.x + from.width;
+          const y1 = from.y + from.height / 2;
+          const x2 = to.x;
+          const y2 = to.y + to.height / 2;
+          const dx = Math.max(40, Math.abs(x2 - x1) * 0.45);
+          const pathD =
+            x1 <= x2
+              ? `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`
+              : `M ${from.x + from.width / 2} ${from.y} C ${from.x + from.width / 2} ${from.y - 45}, ${to.x + to.width / 2} ${to.y - 45}, ${to.x + to.width / 2} ${to.y}`;
+          const touchesSelected =
+            selectedBean &&
+            (e.fromId === selectedBean.id || e.toId === selectedBean.id);
+          const stroke = e.isCycle
+            ? "#f75464"
+            : touchesSelected
+              ? "#6db33f"
+              : "#555961";
+          const marker = e.isCycle
+            ? "url(#sp-arrow-cycle)"
+            : touchesSelected
+              ? "url(#sp-arrow-active)"
+              : "url(#sp-arrow)";
+          return (
+            <path
+              key={`${e.fromId}-${e.toId}-${i}`}
+              d={pathD}
+              fill="none"
+              stroke={stroke}
+              strokeWidth={e.isCycle ? 2.2 : touchesSelected ? 2 : 1.3}
+              strokeDasharray={e.isCycle ? "5 3" : undefined}
+              opacity={selectedBean && !touchesSelected && !e.isCycle ? 0.32 : 0.95}
+              markerEnd={marker}
+            />
+          );
+        })}
+
+        {layout.nodes.map((node) => {
+          const b = node.bean;
+          const isSel = selectedBean?.id === b.id;
+          const accent = node.inCycle ? "#f75464" : stereotypeColor(b.stereotype);
+          return (
+            <g
+              key={b.id}
+              transform={`translate(${node.x}, ${node.y})`}
+              style={{ cursor: "pointer" }}
+              onClick={(ev) => {
+                ev.stopPropagation();
+                onSelectBean(b.id);
+              }}
+              onDoubleClick={(ev) => {
+                ev.stopPropagation();
+                void bridge
+                  .rpc("editor.open", { path: b.file, line: b.line, character: 0 })
+                  .catch(() => {});
+              }}
+            >
+              <rect
+                width={node.width}
+                height={node.height}
+                rx={6}
+                fill="var(--sp-bg-elevated)"
+                stroke={isSel ? "#6db33f" : accent}
+                strokeWidth={isSel ? 2.2 : 1.3}
+              />
+              <rect x={0} y={0} width={5} height={node.height} rx={2} fill={accent} />
+              <text
+                x={12}
+                y={20}
+                fontSize={11.5}
+                fontWeight={600}
+                fill="var(--sp-fg-strong)"
+              >
+                {b.className.length > 21 ? `${b.className.slice(0, 20)}…` : b.className}
+              </text>
+              <text
+                x={12}
+                y={38}
+                fontSize={10}
+                fill="var(--sp-fg-muted)"
+                fontFamily="var(--sp-font-mono)"
+              >
+                {b.stereotypeLabel}
+                {b.isPrimary ? " ★" : ""}
+              </text>
+            </g>
+          );
+        })}
+      </>
+    ),
+    [layout, nodePosById, selectedBean, onSelectBean],
   );
 
   const incomingForSelected = useMemo(() => {
@@ -149,210 +275,145 @@ export function BeansTab({ snapshot, t, focusedBeanId, onSelectBean }: Props) {
       ) : (
         <>
           {(mode === "split" || mode === "graph") && (
-            <div
-              className="sp-graph-wrap"
-              style={{ height: mode === "graph" ? 420 : 270 }}
-              onMouseDown={(e) => setDragOrigin({ x: e.clientX - pan.x, y: e.clientY - pan.y })}
-              onMouseMove={(e) => {
-                if (dragOrigin) {
-                  setPan({ x: e.clientX - dragOrigin.x, y: e.clientY - dragOrigin.y });
-                }
-              }}
-              onMouseUp={() => setDragOrigin(null)}
-              onMouseLeave={() => setDragOrigin(null)}
-            >
-              <div className="sp-graph-controls">
-                <button
-                  type="button"
-                  className="sp-btn"
-                  onClick={() => setZoom((z) => Math.min(2.2, +(z + 0.15).toFixed(2)))}
-                >
-                  {t.beans.zoomIn}
-                </button>
-                <button
-                  type="button"
-                  className="sp-btn"
-                  onClick={() => setZoom((z) => Math.max(0.45, +(z - 0.15).toFixed(2)))}
-                >
-                  {t.beans.zoomOut}
-                </button>
-                <button
-                  type="button"
-                  className="sp-btn"
-                  onClick={() => {
-                    setZoom(1);
-                    setPan({ x: 0, y: 0 });
-                  }}
-                >
-                  {t.beans.zoomReset}
-                </button>
+            <>
+              {graphSubset.truncated && (
+                <div className="sp-banner">
+                  {t.beans.graphFocusedNotice}: {graphSubset.beans.length} / {graphSubset.totalCount}
+                </div>
+              )}
+              <div
+                className="sp-graph-wrap"
+                style={{ height: mode === "graph" ? 420 : 270 }}
+                onMouseDown={(e) => setDragOrigin({ x: e.clientX - pan.x, y: e.clientY - pan.y })}
+                onMouseMove={(e) => {
+                  if (dragOrigin) {
+                    setPan({ x: e.clientX - dragOrigin.x, y: e.clientY - dragOrigin.y });
+                  }
+                }}
+                onMouseUp={() => setDragOrigin(null)}
+                onMouseLeave={() => setDragOrigin(null)}
+              >
+                <div className="sp-graph-controls">
+                  <button
+                    type="button"
+                    className="sp-btn"
+                    onClick={() => setZoom((z) => Math.min(2.2, +(z + 0.15).toFixed(2)))}
+                  >
+                    {t.beans.zoomIn}
+                  </button>
+                  <button
+                    type="button"
+                    className="sp-btn"
+                    onClick={() => setZoom((z) => Math.max(0.45, +(z - 0.15).toFixed(2)))}
+                  >
+                    {t.beans.zoomOut}
+                  </button>
+                  <button
+                    type="button"
+                    className="sp-btn"
+                    onClick={() => {
+                      setZoom(1);
+                      setPan({ x: 0, y: 0 });
+                    }}
+                  >
+                    {t.beans.zoomReset}
+                  </button>
+                </div>
+                <svg width="100%" height="100%" style={{ cursor: dragOrigin ? "grabbing" : "grab" }}>
+                  <defs>
+                    <marker
+                      id="sp-arrow"
+                      viewBox="0 0 10 10"
+                      refX="8"
+                      refY="5"
+                      markerWidth="6"
+                      markerHeight="6"
+                      orient="auto-start-reverse"
+                    >
+                      <path d="M 0 1 L 10 5 L 0 9 z" fill="#868a91" />
+                    </marker>
+                    <marker
+                      id="sp-arrow-active"
+                      viewBox="0 0 10 10"
+                      refX="8"
+                      refY="5"
+                      markerWidth="6"
+                      markerHeight="6"
+                      orient="auto-start-reverse"
+                    >
+                      <path d="M 0 1 L 10 5 L 0 9 z" fill="#6db33f" />
+                    </marker>
+                    <marker
+                      id="sp-arrow-cycle"
+                      viewBox="0 0 10 10"
+                      refX="8"
+                      refY="5"
+                      markerWidth="7"
+                      markerHeight="7"
+                      orient="auto-start-reverse"
+                    >
+                      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f75464" />
+                    </marker>
+                  </defs>
+
+                  <g transform={`translate(${pan.x}, ${pan.y}) scale(${zoom})`}>
+                    {graphElements}
+                  </g>
+                </svg>
               </div>
-              <svg width="100%" height="100%" style={{ cursor: dragOrigin ? "grabbing" : "grab" }}>
-                <defs>
-                  <marker
-                    id="sp-arrow"
-                    viewBox="0 0 10 10"
-                    refX="8"
-                    refY="5"
-                    markerWidth="6"
-                    markerHeight="6"
-                    orient="auto-start-reverse"
-                  >
-                    <path d="M 0 1 L 10 5 L 0 9 z" fill="#868a91" />
-                  </marker>
-                  <marker
-                    id="sp-arrow-active"
-                    viewBox="0 0 10 10"
-                    refX="8"
-                    refY="5"
-                    markerWidth="6"
-                    markerHeight="6"
-                    orient="auto-start-reverse"
-                  >
-                    <path d="M 0 1 L 10 5 L 0 9 z" fill="#6db33f" />
-                  </marker>
-                  <marker
-                    id="sp-arrow-cycle"
-                    viewBox="0 0 10 10"
-                    refX="8"
-                    refY="5"
-                    markerWidth="7"
-                    markerHeight="7"
-                    orient="auto-start-reverse"
-                  >
-                    <path d="M 0 1 L 10 5 L 0 9 z" fill="#f75464" />
-                  </marker>
-                </defs>
-
-                <g transform={`translate(${pan.x}, ${pan.y}) scale(${zoom})`}>
-                  {layout.edges.map((e, i) => {
-                    const from = nodePosById.get(e.fromId);
-                    const to = nodePosById.get(e.toId);
-                    if (!from || !to) return null;
-                    const x1 = from.x + from.width;
-                    const y1 = from.y + from.height / 2;
-                    const x2 = to.x;
-                    const y2 = to.y + to.height / 2;
-                    const dx = Math.max(40, Math.abs(x2 - x1) * 0.45);
-                    const pathD =
-                      x1 <= x2
-                        ? `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`
-                        : `M ${from.x + from.width / 2} ${from.y} C ${from.x + from.width / 2} ${from.y - 45}, ${to.x + to.width / 2} ${to.y - 45}, ${to.x + to.width / 2} ${to.y}`;
-                    const touchesSelected =
-                      selectedBean &&
-                      (e.fromId === selectedBean.id || e.toId === selectedBean.id);
-                    const stroke = e.isCycle
-                      ? "#f75464"
-                      : touchesSelected
-                        ? "#6db33f"
-                        : "#555961";
-                    const marker = e.isCycle
-                      ? "url(#sp-arrow-cycle)"
-                      : touchesSelected
-                        ? "url(#sp-arrow-active)"
-                        : "url(#sp-arrow)";
-                    return (
-                      <path
-                        key={`${e.fromId}-${e.toId}-${i}`}
-                        d={pathD}
-                        fill="none"
-                        stroke={stroke}
-                        strokeWidth={e.isCycle ? 2.2 : touchesSelected ? 2 : 1.3}
-                        strokeDasharray={e.isCycle ? "5 3" : undefined}
-                        opacity={selectedBean && !touchesSelected && !e.isCycle ? 0.32 : 0.95}
-                        markerEnd={marker}
-                      />
-                    );
-                  })}
-
-                  {layout.nodes.map((node) => {
-                    const b = node.bean;
-                    const isSel = selectedBean?.id === b.id;
-                    const accent = node.inCycle ? "#f75464" : stereotypeColor(b.stereotype);
-                    return (
-                      <g
-                        key={b.id}
-                        transform={`translate(${node.x}, ${node.y})`}
-                        style={{ cursor: "pointer" }}
-                        onClick={(ev) => {
-                          ev.stopPropagation();
-                          onSelectBean(b.id);
-                        }}
-                        onDoubleClick={(ev) => {
-                          ev.stopPropagation();
-                          openLocation(b.file, b.line);
-                        }}
-                      >
-                        <rect
-                          width={node.width}
-                          height={node.height}
-                          rx={6}
-                          fill="var(--sp-bg-elevated)"
-                          stroke={isSel ? "#6db33f" : accent}
-                          strokeWidth={isSel ? 2.2 : 1.3}
-                        />
-                        <rect x={0} y={0} width={5} height={node.height} rx={2} fill={accent} />
-                        <text
-                          x={12}
-                          y={20}
-                          fontSize={11.5}
-                          fontWeight={600}
-                          fill="var(--sp-fg-strong)"
-                        >
-                          {b.className.length > 21 ? `${b.className.slice(0, 20)}…` : b.className}
-                        </text>
-                        <text
-                          x={12}
-                          y={38}
-                          fontSize={10}
-                          fill="var(--sp-fg-muted)"
-                          fontFamily="var(--sp-font-mono)"
-                        >
-                          {b.stereotypeLabel}
-                          {b.isPrimary ? " ★" : ""}
-                        </text>
-                      </g>
-                    );
-                  })}
-                </g>
-              </svg>
-            </div>
+            </>
           )}
 
           {(mode === "split" || mode === "table") && (
             <div className="sp-grid-2">
-              <div className="sp-table-wrap" style={{ maxHeight: 280 }}>
-                <table className="sp-table">
-                  <thead>
-                    <tr>
-                      <th>Bean</th>
-                      <th>Stereotype</th>
-                      <th>Deps</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {filteredBeans.map((b) => (
-                      <tr
-                        key={b.id}
-                        className={`clickable ${selectedBean?.id === b.id ? "selected" : ""}`}
-                        onClick={() => onSelectBean(b.id)}
-                        onDoubleClick={() => openLocation(b.file, b.line)}
-                      >
-                        <td>
-                          <div style={{ fontWeight: 600, color: "var(--sp-fg-strong)" }}>
-                            {b.className}
-                          </div>
-                          <div className="sp-mono sp-muted">{b.name}</div>
-                        </td>
-                        <td>
-                          <span className="sp-chip">{b.stereotypeLabel}</span>
-                          {b.isPrimary && <span className="sp-chip green">Primary</span>}
-                        </td>
-                        <td className="sp-mono">{b.dependencies.length}</td>
+              <div className="sp-split">
+                <div className="sp-table-wrap" style={{ maxHeight: 280 }}>
+                  <table className="sp-table">
+                    <thead>
+                      <tr>
+                        <th>Bean</th>
+                        <th>Stereotype</th>
+                        <th>Deps</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody>
+                      {visibleBeans.map((b) => (
+                        <tr
+                          key={b.id}
+                          className={`clickable ${selectedBean?.id === b.id ? "selected" : ""}`}
+                          onClick={() => onSelectBean(b.id)}
+                          onDoubleClick={() => openLocation(b.file, b.line)}
+                        >
+                          <td>
+                            <div style={{ fontWeight: 600, color: "var(--sp-fg-strong)" }}>
+                              {b.className}
+                            </div>
+                            <div className="sp-mono sp-muted">{b.name}</div>
+                          </td>
+                          <td>
+                            <span className="sp-chip">{b.stereotypeLabel}</span>
+                            {b.isPrimary && <span className="sp-chip green">Primary</span>}
+                          </td>
+                          <td className="sp-mono">{b.dependencies.length}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                {filteredBeans.length > visibleBeans.length && (
+                  <div className="sp-toolbar" style={{ justifyContent: "space-between" }}>
+                    <span className="sp-muted">
+                      {t.common.showing} {visibleBeans.length} / {filteredBeans.length}
+                    </span>
+                    <button
+                      type="button"
+                      className="sp-btn"
+                      onClick={() => setVisibleCount((c) => c + BEAN_TABLE_STEP)}
+                    >
+                      {t.common.showMore}
+                    </button>
+                  </div>
+                )}
               </div>
 
               {selectedBean && (

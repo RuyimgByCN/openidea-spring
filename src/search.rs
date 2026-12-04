@@ -1,6 +1,4 @@
-use crate::boot_metadata::MetadataIndex;
 use crate::model::SpringProjectModel;
-use crate::parser_config::resolve_effective_properties;
 use openidea_plugin::search::{SearchItem, SearchPage, SearchTarget};
 
 pub fn search_category(
@@ -68,13 +66,12 @@ fn search_config(
     q: &str,
     max: usize,
 ) -> SearchPage {
-    let files = model.all_config_files();
-    let eff = resolve_effective_properties(&files, active_profile);
+    let eff = model.effective_properties(active_profile);
     let cp_classes = model.all_config_prop_classes();
-    let meta_idx = MetadataIndex::build(&model.custom_metadata, &cp_classes);
+    let meta_idx = model.metadata_index();
 
     let mut scored: Vec<(i32, SearchItem)> = Vec::new();
-    for p in &eff {
+    for p in eff.iter() {
         let kl = p.key.to_ascii_lowercase();
         let score = if q.is_empty() {
             20

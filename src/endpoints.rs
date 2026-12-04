@@ -1,5 +1,4 @@
 use crate::model::{EndpointDef, EndpointKind, SpringProjectModel};
-use crate::parser_config::resolve_effective_properties;
 use openidea_plugin::endpoints::Endpoint as HostEndpoint;
 use serde::{Deserialize, Serialize};
 
@@ -28,8 +27,7 @@ pub fn resolve_base_url(
     model: &SpringProjectModel,
     active_profile: Option<&str>,
 ) -> (String, String) {
-    let config_files = model.all_config_files();
-    let eff = resolve_effective_properties(&config_files, active_profile);
+    let eff = model.effective_properties(active_profile);
     let port = eff
         .iter()
         .find(|p| p.relaxed_key == "server.port")

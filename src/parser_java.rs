@@ -66,47 +66,95 @@ struct MemberDecl {
     body_range_bytes: Option<(usize, usize)>,
 }
 
+fn is_spring_annotation_name(seg: &str) -> bool {
+    matches!(
+        seg,
+        "SpringBootApplication"
+            | "Component"
+            | "Service"
+            | "Repository"
+            | "Controller"
+            | "RestController"
+            | "Configuration"
+            | "ConfigurationProperties"
+            | "EnableConfigurationProperties"
+            | "Bean"
+            | "Autowired"
+            | "Inject"
+            | "Resource"
+            | "Qualifier"
+            | "Primary"
+            | "Lazy"
+            | "Scope"
+            | "Value"
+            | "Profile"
+            | "PropertySource"
+            | "PropertySources"
+            | "FeignClient"
+            | "Named"
+            | "Entity"
+            | "Query"
+            | "NativeQuery"
+            | "EventListener"
+            | "TransactionalEventListener"
+            | "Scheduled"
+            | "Schedules"
+            | "Transactional"
+            | "Async"
+            | "PreAuthorize"
+            | "PostAuthorize"
+            | "Secured"
+            | "Cacheable"
+            | "CacheEvict"
+            | "CachePut"
+            | "Caching"
+            | "ImportResource"
+            | "ControllerAdvice"
+            | "RestControllerAdvice"
+    ) || seg.starts_with("Conditional")
+        || seg.ends_with("Mapping")
+        || seg.ends_with("Exchange")
+        || seg.ends_with("Authorize")
+}
+
 fn may_contain_spring_constructs(text: &str) -> bool {
-    if text.as_bytes().contains(&b'@') {
-        const ANN_HINTS: &[&str] = &[
-            "SpringBootApplication",
-            "Component",
-            "Service",
-            "Repository",
-            "Controller",
-            "Configuration",
-            "Bean",
-            "Autowired",
-            "Inject",
-            "Resource",
-            "Qualifier",
-            "Value",
-            "Profile",
-            "Conditional",
-            "PropertySource",
-            "FeignClient",
-            "HttpExchange",
-            "Named",
-            "Entity",
-            "Query",
-            "EventListener",
-            "Scheduled",
-            "Transactional",
-            "Async",
-            "Authorize",
-            "Cache",
-            "Mapping",
-            "Exchange",
-        ];
-        if ANN_HINTS.iter().any(|k| text.contains(k)) {
-            return true;
+    let b = text.as_bytes();
+    let len = b.len();
+    let mut i = 0usize;
+    while i < len {
+        if b[i] == b'@' {
+            if i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_') {
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            while j < len && matches!(b[j], b' ' | b'\t') {
+                j += 1;
+            }
+            let id_start = j;
+            let mut last_seg_start = j;
+            while j < len && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'.') {
+                if b[j] == b'.' {
+                    last_seg_start = j + 1;
+                }
+                j += 1;
+            }
+            if j > id_start && last_seg_start < j {
+                let seg = &text[last_seg_start..j];
+                if is_spring_annotation_name(seg) {
+                    return true;
+                }
+            }
+            i = j.max(i + 1);
+            continue;
         }
+        i += 1;
     }
-    text.contains("Repository")
+    text.contains("RouterFunction")
         || text.contains("publishEvent(")
-        || text.contains("RouterFunction")
         || text.contains("router {")
         || text.contains("coRouter {")
+        || (text.contains("Repository") && (text.contains("extends") || text.contains(':')))
 }
 
 pub fn parse_jvm_source(path: &str, language: &str, text: &str) -> FileFacts {
@@ -3048,5 +3096,36 @@ class Second { @Autowired Repo second; }
             "java",
             "\u{feff}class 订单服务 { int 数量 = 1; }",
         );
+    }
+
+    #[test]
+    fn single_pass_prefilter_rejects_pojos_and_accepts_spring_constructs() {
+        let pojo = concat!(
+            "package com.example.dto;\n",
+            "import lombok.Data;\n",
+            "import lombok.extern.slf4j.Slf4j;\n",
+            "@Data\n@Slf4j\n",
+            "public class UserService {\n",
+            "    private String cacheMap;\n",
+            "    private String queryParam;\n",
+            "    // contact foo@bar.com\n",
+            "    @Override public String toString() { return getValue(); }\n",
+            "    public String getValue() { return \"ok\"; }\n",
+            "}\n"
+        );
+        assert!(!may_contain_spring_constructs(pojo));
+
+        assert!(may_contain_spring_constructs("@Service class S {}"));
+        assert!(may_contain_spring_constructs(
+            "@org.springframework.stereotype.Component class C {}"
+        ));
+        assert!(may_contain_spring_constructs("@GetMapping(\"/hi\") void hi() {}"));
+        assert!(may_contain_spring_constructs("@ConditionalOnProperty(\"a\") class P {}"));
+        assert!(may_contain_spring_constructs(
+            "public interface UserRepo extends JpaRepository<User, Long> {}"
+        ));
+        assert!(may_contain_spring_constructs(
+            "class R { RouterFunction<?> r() { return null; } }"
+        ));
     }
 }

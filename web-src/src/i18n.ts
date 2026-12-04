@@ -13,6 +13,11 @@ export interface Strings {
     data: string;
     runtime: string;
   };
+  common: {
+    showing: string;
+    showMore: string;
+    filterPlaceholder: string;
+  };
   beans: {
     searchPlaceholder: string;
     allStereotypes: string;
@@ -20,6 +25,7 @@ export interface Strings {
     viewGraph: string;
     viewTable: string;
     cycleWarning: string;
+    graphFocusedNotice: string;
     zoomIn: string;
     zoomOut: string;
     zoomReset: string;
@@ -122,6 +128,11 @@ const EN: Strings = {
     data: "Data · SpEL · Cron",
     runtime: "Runtime & Actuator",
   },
+  common: {
+    showing: "Showing",
+    showMore: "Show more",
+    filterPlaceholder: "Filter entities, repositories, SpEL, @Scheduled...",
+  },
   beans: {
     searchPlaceholder: "Search beans by name, class, FQN...",
     allStereotypes: "All Stereotypes",
@@ -129,6 +140,7 @@ const EN: Strings = {
     viewGraph: "Graph",
     viewTable: "List",
     cycleWarning: "Circular dependency cycle detected",
+    graphFocusedNotice: "Large project: showing focused dependency neighborhood",
     zoomIn: "+",
     zoomOut: "−",
     zoomReset: "Reset",
@@ -232,6 +244,11 @@ const ZH: Strings = {
     data: "Data · SpEL · Cron",
     runtime: "运行时与 Actuator",
   },
+  common: {
+    showing: "已显示",
+    showMore: "加载更多",
+    filterPlaceholder: "筛选实体、Repository、SpEL、@Scheduled...",
+  },
   beans: {
     searchPlaceholder: "按 Bean 名称、类名或包路径搜索...",
     allStereotypes: "全部注解类型",
@@ -239,6 +256,7 @@ const ZH: Strings = {
     viewGraph: "依赖图",
     viewTable: "列表",
     cycleWarning: "检测到循环依赖",
+    graphFocusedNotice: "大型项目已切换为局部焦点依赖图",
     zoomIn: "+",
     zoomOut: "−",
     zoomReset: "重置",

@@ -11,7 +11,9 @@ pub fn implementation(
     at: Position,
     active_profile: Option<&str>,
 ) -> Vec<Location> {
-    let model = cache.model_for_doc(&doc.path, &doc.language, &doc.text, active_profile);
+    let Some(model) = cache.model_for_doc(&doc.path, &doc.language, &doc.text, active_profile) else {
+        return Vec::new();
+    };
     let Some(facts) = model.files.get(&doc.path) else {
         return Vec::new();
     };
@@ -35,7 +37,9 @@ pub fn document_links(
     doc: &Document,
     active_profile: Option<&str>,
 ) -> Vec<DocumentLink> {
-    let model = cache.model_for_doc(&doc.path, &doc.language, &doc.text, active_profile);
+    let Some(model) = cache.model_for_doc(&doc.path, &doc.language, &doc.text, active_profile) else {
+        return Vec::new();
+    };
     let Some(facts) = model.files.get(&doc.path) else {
         return Vec::new();
     };
@@ -71,7 +75,9 @@ pub fn gutter_actions(
     doc: &Document,
     active_profile: Option<&str>,
 ) -> Vec<GutterAction> {
-    let model = cache.model_for_doc(&doc.path, &doc.language, &doc.text, active_profile);
+    let Some(model) = cache.model_for_doc(&doc.path, &doc.language, &doc.text, active_profile) else {
+        return Vec::new();
+    };
     let Some(facts) = model.files.get(&doc.path) else {
         return Vec::new();
     };
@@ -121,7 +127,9 @@ pub fn sql_injections(
     doc: &Document,
     active_profile: Option<&str>,
 ) -> Vec<Injection> {
-    let model = cache.model_for_doc(&doc.path, &doc.language, &doc.text, active_profile);
+    let Some(model) = cache.model_for_doc(&doc.path, &doc.language, &doc.text, active_profile) else {
+        return Vec::new();
+    };
     let Some(facts) = model.files.get(&doc.path) else {
         return Vec::new();
     };
@@ -149,7 +157,9 @@ pub fn file_actions(
     selection: Range,
     active_profile: Option<&str>,
 ) -> Vec<FileAction> {
-    let model = cache.model_for_doc(&doc.path, &doc.language, &doc.text, active_profile);
+    let Some(model) = cache.model_for_doc(&doc.path, &doc.language, &doc.text, active_profile) else {
+        return Vec::new();
+    };
     let Some(facts) = model.files.get(&doc.path) else {
         return Vec::new();
     };

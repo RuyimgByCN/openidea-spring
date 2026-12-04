@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { BridgeClient, filterEndpoints, layoutBeanGraph } from "../bridge";
+import { BridgeClient, filterEndpoints, layoutBeanGraph, selectGraphSubset } from "../bridge";
 import { getStrings } from "../i18n";
 import { DEMO_SNAPSHOT, type BeanGraphEdge, type BeanItem, type InitPayload } from "../types";
 
@@ -230,5 +230,30 @@ describe("Spring WebView BridgeClient & helpers", () => {
     const springViewBlock = manifest.match(/\[\[contributes\.views\]\]\s*id\s*=\s*"spring"[\s\S]*?(?=\[\[|$)/)?.[0] ?? "";
     expect(springViewBlock).toContain('location = "left"');
     expect(springViewBlock).toContain("secondary = true");
+  });
+
+  it("caps large bean graphs to a focused neighborhood preserving neighbors and cycles", () => {
+    const beans: BeanItem[] = Array.from({ length: 220 }, (_, i) => ({
+      ...DEMO_SNAPSHOT.beans[0],
+      id: `B${i}`,
+      name: `bean${i}`,
+      className: `Bean${i}`,
+      classFqn: `com.example.Bean${i}`,
+    }));
+    const edges: BeanGraphEdge[] = [
+      { fromId: "B50", toId: "B199", label: "dep", isCycle: false },
+      { fromId: "B180", toId: "B50", label: "caller", isCycle: false },
+      { fromId: "B210", toId: "B211", label: "cyc", isCycle: true },
+    ];
+    const subset = selectGraphSubset(beans, edges, [["B210", "B211"]], "B50", 80);
+    expect(subset.truncated).toBe(true);
+    expect(subset.totalCount).toBe(220);
+    expect(subset.beans.length).toBe(80);
+    const ids = new Set(subset.beans.map((b) => b.id));
+    expect(ids.has("B50")).toBe(true);
+    expect(ids.has("B199")).toBe(true);
+    expect(ids.has("B180")).toBe(true);
+    expect(ids.has("B210")).toBe(true);
+    expect(ids.has("B211")).toBe(true);
   });
 });
