@@ -76,14 +76,19 @@ pub fn gutter_actions(
         return Vec::new();
     };
     let mut actions = Vec::new();
-    for b in &facts.beans {
-        actions.push(GutterAction {
-            line: b.line,
-            icon: Some("icons/marker_bean.svg".into()),
-            tooltip: format!("Inspect `{}` in Spring Dependency Graph", b.name),
-            command: "inspect-bean-at-caret".into(),
-            argument: Some(b.id.clone()),
-        });
+    let emit_bean_actions = facts.is_kotlin
+        || !doc.language.eq_ignore_ascii_case("java")
+        || openidea_plugin::host::setting_bool("showJavaBeanGutterMarkers").unwrap_or(false);
+    if emit_bean_actions {
+        for b in &facts.beans {
+            actions.push(GutterAction {
+                line: b.line,
+                icon: Some("icons/marker_bean.svg".into()),
+                tooltip: format!("Inspect `{}` in Spring Dependency Graph", b.name),
+                command: "inspect-bean-at-caret".into(),
+                argument: Some(b.id.clone()),
+            });
+        }
     }
     for ep in &facts.endpoints {
         if matches!(ep.kind, EndpointKind::WebFlux | EndpointKind::HttpExchange) {

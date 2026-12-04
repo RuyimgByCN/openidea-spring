@@ -1,15 +1,17 @@
 id = "ruyimg.spring"
 name = "Spring & Spring Boot"
-version = "0.1.5"
+version = "0.2.0"
 description = "IntelliJ IDEA-aligned Spring & Spring Boot developer suite for OpenIDEA (zero duplication of built-in IDE Spring features): Bean DI index & interactive Dependency Graph, Core/Web/Data/Config/SpEL/Cron inspections & quick fixes, Constructor Injection refactoring, Spring Boot Config completion/hover/profile diff/YAML↔Properties converter, WebFlux & @HttpExchange endpoints, Spring Data JPA derived query engine & @Query SQL injection, 6-field Cron explainer, Services tool window, Actuator monitor, optional pure-Java Runtime Probe Agent, Console log highlighting, Datasource sync, and Spring templates."
+description-file = "DESCRIPTION.md"
 authors = ["ruyimg"]
 homepage = "https://github.com/RuyimgByCN/openidea-spring"
 license = "Apache-2.0"
-change-notes = "0.1.5 — Dock the Spring tool window in Left Bottom (location = \"left\", secondary = true) by default and reserve OpenIDEA's corner-inset area (--openidea-corner-inset-width / --openidea-corner-inset-height) with responsive wrapping in the header bar so top-right Options/Hide icons never overlap header actions in narrow Left Bottom or Right panels. 0.1.4 — Harden WebView RPC initialization/timeouts, Spring bean candidate resolution and cursor-scoped constructor injection; add multi-profile expressions and safer YAML/Properties conversion previews; recursively mask runtime/JMX secrets and tighten Agent response handling; reuse incremental FileFacts and BeanLookupIndex, compute configuration metadata/inlay hints on demand, and defer large Bean graph rendering for large projects. 0.1.3 — Eliminate Wasmtime CPU fuel exhaustion during background navigation indexing and large project scans: stop DocumentIndexer from triggering full-project scans or eager bean-graph recomputation, replace O(B×I) bean resolution with O(1) BeanLookupIndex and lazy dirty-tracked bean graphs, add content-hash parse caching and lossless Spring prefilters for plain Java/Kotlin/XML files, and automatically refill host fuel via cancellable background tasks when scanning larger projects. 0.1.2 — Fix UTF-8 char-boundary panics when parsing Spring XML, Java/Kotlin, or JPA derived queries containing UTF-8 BOM (U+FEFF) or multi-byte non-ASCII characters; guard malformed slice bounds in Java/Kotlin parsing; strip leading UTF-8 BOM in .properties and YAML parsing/conversion while preserving accurate source ranges. 0.1.1 — Guard field-to-constructor injection refactoring against classes with existing constructors, Lombok constructor annotations, pre-initialized/final/volatile/multi-declarator fields, or `@Autowired(required = false)` so unsafe non-compiling edits are refused; upgrade YAML↔Properties conversion to structure-preserving AST conversion (`serde_yaml_ng`, indexed Spring keys such as `servers[0].host`, and `java.util.Properties`-compliant escaping) while refusing destructive edits on invalid/unsupported configs. 0.1.0 — Initial release: (1) Spring Core Bean DI cross-file index, gutter markers, Find Usages/Rename for Qualifiers/Events/Properties, interactive SVG Bean Dependency Graph, and Core inspections (missing/ambiguous/circular beans, field injection + Constructor Injection quick fix, @Transactional/@Async checks); (2) Spring Boot Config 180+ curated properties + metadata JSON + @ConfigurationProperties completion/hover/diagnostics, Status Bar active profile switcher, Effective Config explorer, native Profile Diff, YAML↔Properties converter, Kotlin/@ConditionalOnProperty navigation, and Maven/Gradle starter detection; (3) Spring WebFlux & @HttpExchange EndpointsProvider, Unified Endpoints Explorer, @PathVariable & duplicate-route inspections, cURL & full-URL helpers; (4) Spring Data JPA derived query validation/completion/JPQL preview, @Query SQL language injection & param checks, SpEL validator, and 6-field Spring Cron explainer; (5) Optional pure-Java loopback Runtime Probe Agent, live Actuator & Loggers control, Services tool window detail tabs, Run console highlight rules, one-click Datasource sync, and Spring file/live templates."
+change-notes = "0.2.0 — Upgraded to OpenIDEA API 1.21: de-duplicated built-in Java Bean gutter markers and Services Boot apps behind optional toggles, added Database-to-JPA Entity & Repository generator, Run Anything (spring), Spring Assistant agent skill, incomplete completion-list, Autoscroll from Source (caret-moved), inactive @Profile dimming via styled decorations, Services/Run Console toolbars, and named Spring Probe javaAgent executor."
+change-notes-file = "CHANGELOG.md"
 categories = ["frameworks", "tools"]
 icon = "icons/spring.svg"
 icon-dark = "icons/spring_dark.svg"
-engines.openidea = "^1.14"
+engines.openidea = "^1.21"
 wasm = "dist/plugin.wasm"
 activation = [
   "on-view:spring",
@@ -19,7 +21,9 @@ activation = [
   "on-language:kotlin",
   "on-language:yaml",
   "on-language:properties",
+  "on-event:caret-moved",
   "on-event:settings-changed",
+  "on-event:project-closed",
   "on-startup-finished",
 ]
 
@@ -34,16 +38,43 @@ required = [
   "clipboard",
 ]
 optional = [
+  "project.write",
   "net:127.0.0.1",
   "net:localhost",
   "net:ask",
+  "net.http:setting:actuatorUrls",
   "database.sources",
+  "database.schema",
 ]
+
+[capabilities.reasons]
+"project.read" = "Index Spring beans, configuration files, repositories, and endpoints in the open project"
+"editor.read" = "Inspect active Java, Kotlin, XML, YAML, and Properties editors for Spring diagnostics and hints"
+"editor.write" = "Apply Constructor Injection quick fixes and YAML ↔ Properties conversions"
+"build.read" = "Detect Spring Boot starters and Maven/Gradle dependencies"
+"storage" = "Persist selected active profiles, custom Actuator URLs, and UI preferences"
+"events" = "React to file saves, caret movement, project close, and settings changes"
+"clipboard" = "Copy generated cURL commands, URLs, JPQL previews, and Actuator payloads"
+"project.write" = "Write generated Spring Data JPA @Entity and JpaRepository Java files into source directories"
+"net:127.0.0.1" = "Query loopback Spring Boot Actuator and Spring Probe runtime agent ports"
+"net:localhost" = "Query Spring Boot Actuator endpoints on localhost"
+"net:ask" = "Connect to user-specified remote Actuator URLs upon approval"
+"net.http:setting:actuatorUrls" = "Poll Spring Boot Actuator URLs configured in the actuatorUrls setting"
+"database.sources" = "Sync detected spring.datasource settings to OpenIDEA's Database tool window"
+"database.schema" = "Read table columns, primary keys, and foreign keys to generate JPA entities and repositories"
 
 # Optional high-risk `java.agent` capability is derived automatically from this declaration.
 [[contributes.javaAgents]]
 path = "agent/openidea-spring-agent.jar"
 args = "ports=47391-47398"
+executor = "Spring Probe"
+
+[[contributes.runAnything]]
+prefix = "spring"
+title = "Switch Spring profiles, jump to beans/endpoints, inspect Actuator, or open Spring panels"
+
+[[contributes.skills]]
+path = "skills/spring-assistant/SKILL.md"
 
 [[contributes.views]]
 id = "spring"
@@ -70,7 +101,8 @@ title = "Spring Config"
 
 [[contributes.statusBar]]
 id = "spring-profile"
-text = "Spring"
+icon = "icons/spring.svg"
+iconDark = "icons/spring_dark.svg"
 tooltip = "Spring Active Profile & Tools"
 command = "switch-profile"
 align = "right"
@@ -285,6 +317,16 @@ id = "toggle-console-highlight"
 title = "Spring: Toggle Spring Boot Console Highlighting"
 category = "Spring › Runtime"
 
+[[contributes.commands]]
+id = "generate-jpa-entity"
+title = "Generate Spring Data JPA Entity & Repository"
+category = "Spring › Data"
+
+[[contributes.commands]]
+id = "open-settings"
+title = "Spring: Open Settings"
+category = "Spring"
+
 # --- Menus ---
 
 [[contributes.menus]]
@@ -310,6 +352,10 @@ command = "connect-actuator"
 [[contributes.menus]]
 menu = "tools"
 command = "refresh-index"
+
+[[contributes.menus]]
+menu = "tools"
+command = "open-settings"
 
 [[contributes.menus]]
 menu = "editor.context"
@@ -375,6 +421,38 @@ menu = "viewItem.context"
 view = "spring-services"
 command = "open-runtime"
 when = "viewItemKind == app"
+
+[[contributes.menus]]
+menu = "database.table.context"
+command = "generate-jpa-entity"
+submenu = "Generate"
+when = "databaseObjectKind == table"
+
+[[contributes.menus]]
+menu = "services.context"
+command = "open-runtime"
+
+[[contributes.menus]]
+menu = "services.context"
+command = "connect-actuator"
+
+[[contributes.menus]]
+menu = "services.toolbar"
+command = "refresh-runtime"
+
+[[contributes.menus]]
+menu = "services.toolbar"
+command = "open-runtime"
+
+[[contributes.menus]]
+menu = "runConsole.toolbar"
+command = "open-runtime-browser"
+when = "runKind == 'java' || runKind == 'kotlin'"
+
+[[contributes.menus]]
+menu = "runConsole.toolbar"
+command = "toggle-console-highlight"
+when = "runKind == 'java' || runKind == 'kotlin'"
 
 # --- Keymaps ---
 

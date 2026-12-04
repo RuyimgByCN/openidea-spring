@@ -111,6 +111,8 @@ export default function App() {
         const extra = msg.extra as Record<string, unknown> | undefined;
         if (typeof extra?.beanId === "string") setFocusedBeanId(extra.beanId);
         if (typeof extra?.cron === "string") setInitialCron(extra.cron);
+      } else if (msg.op === "scroll-to-bean" && typeof msg.beanId === "string") {
+        setFocusedBeanId(msg.beanId);
       }
     });
 

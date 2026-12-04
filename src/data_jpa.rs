@@ -1,6 +1,6 @@
 use crate::model::{EntityDef, QuerySite, RepositoryDef, RepositoryMethod};
 use crate::text_util::{LineIndex, to_lower_camel_case};
-use openidea_plugin::Range;
+use openidea_plugin::{DatabaseTableSchema, Range};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DerivedPredicate {
@@ -545,6 +545,130 @@ pub fn derived_method_completions(entity: &EntityDef) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+fn to_pascal_case(raw: &str) -> String {
+    let mut out = String::new();
+    for part in raw.split(|c: char| !c.is_ascii_alphanumeric()).filter(|s| !s.is_empty()) {
+        out.push_str(&capitalize_first(&part.to_ascii_lowercase()));
+    }
+    if out.is_empty() {
+        "GeneratedEntity".to_owned()
+    } else {
+        out
+    }
+}
+
+fn map_sql_type_to_java(sql_type: &str) -> (&'static str, Option<&'static str>) {
+    let upper = sql_type.to_ascii_uppercase();
+    if upper.contains("BIGINT") || upper.contains("INT8") || upper.contains("SERIAL8") {
+        ("Long", None)
+    } else if upper.contains("INT") || upper.contains("SMALLINT") || upper.contains("TINYINT") {
+        ("Integer", None)
+    } else if upper.contains("DECIMAL") || upper.contains("NUMERIC") {
+        ("BigDecimal", Some("java.math.BigDecimal"))
+    } else if upper.contains("DOUBLE") || upper.contains("FLOAT8") {
+        ("Double", None)
+    } else if upper.contains("FLOAT") || upper.contains("REAL") {
+        ("Float", None)
+    } else if upper.contains("BOOL") || upper.contains("BIT") {
+        ("Boolean", None)
+    } else if upper.contains("TIMESTAMP") || upper.contains("DATETIME") {
+        ("LocalDateTime", Some("java.time.LocalDateTime"))
+    } else if upper.contains("DATE") {
+        ("LocalDate", Some("java.time.LocalDate"))
+    } else if upper.contains("BLOB") || upper.contains("BYTEA") || upper.contains("BINARY") {
+        ("byte[]", None)
+    } else {
+        ("String", None)
+    }
+}
+
+fn snake_to_lower_camel(raw: &str) -> String {
+    let pascal = to_pascal_case(raw);
+    let mut c = pascal.chars();
+    match c.next() {
+        Some(first) => format!("{}{}", first.to_lowercase(), c.as_str()),
+        None => "field".to_owned(),
+    }
+}
+
+pub fn generate_jpa_entity_and_repo(
+    package_name: &str,
+    table_name: &str,
+    schema: &DatabaseTableSchema,
+) -> (String, String, String, String) {
+    let pkg = if package_name.trim().is_empty() {
+        "com.example.demo"
+    } else {
+        package_name.trim()
+    };
+    let entity_name = to_pascal_case(table_name);
+    let repo_name = format!("{entity_name}Repository");
+
+    let mut extra_imports = std::collections::BTreeSet::new();
+    let mut pk_type = "Long".to_owned();
+    let mut fields_code = String::new();
+    let mut methods_code = String::new();
+
+    for col in &schema.columns {
+        let (jtype, import_path) = map_sql_type_to_java(&col.data_type);
+        if let Some(imp) = import_path {
+            extra_imports.insert(imp.to_owned());
+        }
+        let field_name = snake_to_lower_camel(&col.name);
+        if col.primary_key {
+            pk_type = jtype.to_owned();
+            fields_code.push_str("    @Id\n");
+            if matches!(jtype, "Long" | "Integer") {
+                fields_code.push_str("    @GeneratedValue(strategy = GenerationType.IDENTITY)\n");
+            }
+        }
+        if !col.nullable {
+            fields_code.push_str(&format!(
+                "    @Column(name = \"{}\", nullable = false)\n",
+                col.name
+            ));
+        } else {
+            fields_code.push_str(&format!("    @Column(name = \"{}\")\n", col.name));
+        }
+        fields_code.push_str(&format!("    private {jtype} {field_name};\n\n"));
+
+        let pascal_field = capitalize_first(&field_name);
+        methods_code.push_str(&format!(
+            "    public {jtype} get{pascal_field}() {{ return this.{field_name}; }}\n\n"
+        ));
+        methods_code.push_str(&format!(
+            "    public void set{pascal_field}({jtype} {field_name}) {{ this.{field_name} = {field_name}; }}\n\n"
+        ));
+    }
+
+    if schema.columns.is_empty() {
+        fields_code.push_str("    @Id\n    @GeneratedValue(strategy = GenerationType.IDENTITY)\n    private Long id;\n\n");
+    }
+
+    let mut entity_java = format!("package {pkg}.entity;\n\nimport jakarta.persistence.*;\n");
+    for imp in &extra_imports {
+        entity_java.push_str(&format!("import {imp};\n"));
+    }
+    entity_java.push_str(&format!(
+        "\n@Entity\n@Table(name = \"{table_name}\")\npublic class {entity_name} {{\n\n{fields_code}{methods_code}}}\n"
+    ));
+
+    let pk_import = if pk_type == "BigDecimal" {
+        "import java.math.BigDecimal;\n"
+    } else if pk_type == "LocalDate" {
+        "import java.time.LocalDate;\n"
+    } else if pk_type == "LocalDateTime" {
+        "import java.time.LocalDateTime;\n"
+    } else {
+        ""
+    };
+    let repo_java = format!(
+        "package {pkg}.repository;\n\nimport {pkg}.entity.{entity_name};\n{pk_import}import org.springframework.data.jpa.repository.JpaRepository;\nimport org.springframework.stereotype.Repository;\n\n@Repository\npublic interface {repo_name} extends JpaRepository<{entity_name}, {pk_type}> {{\n}}\n"
+    );
+
+    (entity_name, entity_java, repo_name, repo_java)
 }
 
 fn capitalize_first(s: &str) -> String {

@@ -846,7 +846,10 @@ pub fn build_document_index_edges(doc: &IndexDoc, root: &str, cache: &mut Projec
 
     let mut edges = Edges::default();
 
-    // 1. Beans & interfaces -> bean-def#<Type>, bean-def#<name>, and bean-inject# markers
+    let emit_java_bean_markers =
+        !matches!(lang, "java") || openidea_plugin::host::setting_bool("showJavaBeanGutterMarkers").unwrap_or(false);
+
+    // 1. Beans & interfaces -> bean-def#<Type>, bean-def#<name>, and optional bean-inject# markers
     for b in &facts.beans {
         edges.definitions.push(Anchor {
             key: format!("bean-def#{}", b.class_name),
@@ -878,11 +881,13 @@ pub fn build_document_index_edges(doc: &IndexDoc, root: &str, cache: &mut Projec
                 range: b.name_range,
             });
         }
-        // Gutter icon on Bean definition to navigate to injection sites
-        edges.markers.push(Anchor {
-            key: format!("bean-inject#{}", b.class_name),
-            range: b.name_range,
-        });
+        // Gutter icon on Bean definition (Java bean markers gated by showJavaBeanGutterMarkers to avoid duplicating IDE's Java Spring icons)
+        if emit_java_bean_markers {
+            edges.markers.push(Anchor {
+                key: format!("bean-inject#{}", b.class_name),
+                range: b.name_range,
+            });
+        }
     }
 
     // 2. Injection sites -> bean-inject#<target> definitions, bean-def#<target> refs & markers, qualifier# refs
@@ -904,10 +909,12 @@ pub fn build_document_index_edges(doc: &IndexDoc, root: &str, cache: &mut Projec
             key: target_key.clone(),
             range: inj.type_range,
         });
-        edges.markers.push(Anchor {
-            key: target_key,
-            range: inj.range,
-        });
+        if inj.qualifier.is_some() || emit_java_bean_markers {
+            edges.markers.push(Anchor {
+                key: target_key,
+                range: inj.range,
+            });
+        }
     }
 
     // 3. Spring Events -> bidirectional publisher <-> listener

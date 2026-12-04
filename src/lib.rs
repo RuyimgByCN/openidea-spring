@@ -17,15 +17,15 @@ pub mod spel_cron;
 pub mod text_util;
 
 use crate::console_rules::spring_console_rules;
-use crate::data_jpa::parse_derived_query;
+use crate::data_jpa::{generate_jpa_entity_and_repo, parse_derived_query};
 use crate::endpoints::{
     endpoints_for_host_provider, format_curl, join_context_path, resolve_base_url,
     unified_endpoints_for_panel,
 };
 use crate::hover_inlay::InlayPrefs;
 use crate::index::{
-    BeanLookupIndex, ProjectCache, build_document_index_edges, detect_language_from_path,
-    resolve_injection, scan_project, should_index_path,
+    BeanLookupIndex, ProjectCache, bean_matches_profile, build_document_index_edges,
+    detect_language_from_path, resolve_injection, scan_project, should_index_path,
 };
 use crate::model::{EndpointDef, SpringProjectModel};
 use crate::parser_config::{
@@ -54,14 +54,15 @@ use openidea_plugin::language_features::{
     Document as LangDoc, DocumentLink, GutterAction, Injection, Injections, LanguageFeatures,
 };
 use openidea_plugin::providers::{
-    CodeAction, CompletionItem, Document as ProviderDoc, LineMarker, Providers,
+    CodeAction, CompletionItem, CompletionList, Document as ProviderDoc, LineMarker, Providers,
 };
 use openidea_plugin::search::{SearchPage, SearchProvider};
 use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
 use openidea_plugin::{
-    ContentDiff, ContentTab, Context, Error, Event, EventKind, Invocation, Location,
-    NotificationLevel, PickItem, Plugin, Position, Project, Range, StatusItem, StatusMenuEntry,
-    host, register_plugin,
+    ContentDiff, ContentTab, Context, DatabaseTableRef, DecorationColors, Error, Event, EventKind,
+    Invocation, Location, NotificationAction, NotificationLevel, PickItem, Plugin, Position,
+    Project, Range, RunAnything, RunAnythingItem, StatusItem, StatusMenuEntry, StyledDecoration,
+    SubscriptionOptions, host, register_plugin,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -176,6 +177,12 @@ impl SpringPlugin {
             }
             return Some(p);
         }
+        if let Some(p) = host::invoking_project() {
+            if let Ok(r) = p.root() {
+                self.last_project_root = Some(r);
+            }
+            return Some(p);
+        }
         if let Ok(list) = host::projects()
             && let Some(first) = list.into_iter().next()
         {
@@ -240,7 +247,7 @@ impl SpringPlugin {
         let active = self.active_profile_for_root(root);
         let label = active.as_deref().unwrap_or("default");
         let item = StatusItem {
-            text: format!("Spring: {label}"),
+            text: String::new(),
             tooltip: Some(if zh {
                 format!("Spring 当前配置 Profile：{label}（点击切换或打开面板）")
             } else {
@@ -376,6 +383,13 @@ impl SpringPlugin {
                 model.ensure_bean_graph(eff_prof.as_deref());
             }
             self.update_status_bar(Some(&r));
+            if let Some(project) = host::projects().ok().and_then(|l| l.into_iter().find(|p| p.root().ok().as_deref() == Some(r.as_str())))
+                && let Ok(editors) = host::open_editors()
+                && let Some(ed) = editors.into_iter().find(|e| e.active)
+                && let Ok(text) = project.read_file(&ed.path)
+            {
+                self.sync_profile_decorations(&ed.path, &ed.language, &text);
+            }
         }
         host::refresh_view("spring-services");
         let snapshot = self.build_snapshot_json(root.as_deref());
@@ -385,6 +399,132 @@ impl SpringPlugin {
         });
         let _ = host::post_view_message("spring", &msg.to_string());
         snapshot
+    }
+
+    fn sync_profile_decorations(&mut self, path: &str, language: &str, text: &str) {
+        if !matches!(language, "java" | "kotlin") {
+            return;
+        }
+        let prof = self.doc_profile(path, language, text);
+        let root = self.project_root_for_path(path);
+        let model = self.cache.model_for_doc(path, language, text, prof.as_deref());
+        let Some(facts) = model.files.get(path) else {
+            let _ = host::set_styled_decorations(path, "spring-inactive-profile", &[]);
+            return;
+        };
+        let active_label = prof.as_deref().unwrap_or("default");
+        let mut items = Vec::new();
+        for b in &facts.beans {
+            if !b.profiles.is_empty() && !bean_matches_profile(b, prof.as_deref()) {
+                items.push(StyledDecoration {
+                    range: b.name_range,
+                    style: "dimmed".to_owned(),
+                    hover: Some(format!(
+                        "@Profile({}) inactive for active profile `{active_label}`",
+                        b.profiles.join(", ")
+                    )),
+                    after: Some(format!(" // inactive ({active_label})")),
+                    markdown_hover: None,
+                    colors: Some(DecorationColors {
+                        foreground: Some("#888888".to_owned()),
+                        background: None,
+                    }),
+                });
+            }
+        }
+        let _ = root;
+        let _ = host::set_styled_decorations(path, "spring-inactive-profile", &items);
+    }
+
+    fn cmd_generate_jpa_entity(
+        &mut self,
+        ctx: &Invocation<'_>,
+        arg: Option<&str>,
+    ) -> Result<Option<String>, Error> {
+        let zh = is_zh();
+        let raw = arg
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::Invalid("Missing database table context argument".into()))?;
+        let table_ref: DatabaseTableRef = serde_json::from_str(raw)
+            .map_err(|e| Error::Invalid(format!("Invalid database table reference: {e}")))?;
+        let project = self
+            .resolve_project(Some(ctx))
+            .ok_or_else(|| Error::NotFound("No open Spring project".into()))?;
+        let root = self.ensure_project_scanned(&project, false, false);
+        let schema = match project.database_table_schema(&table_ref) {
+            Ok(s) => s,
+            Err(err) => {
+                if matches!(err, Error::Denied(_)) {
+                    let _ = host::notify_with_actions(
+                        NotificationLevel::Warning,
+                        "Spring Data JPA",
+                        &err.to_string(),
+                        &[NotificationAction::new(
+                            if zh { "权限设置..." } else { "Permissions…" },
+                            "open-permissions",
+                        )],
+                    );
+                }
+                return Err(err);
+            }
+        };
+        let default_pkg = self
+            .cache
+            .projects
+            .get(&root)
+            .and_then(|m| m.all_beans().first().map(|b| b.package.clone()))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "com.example.demo".to_owned());
+
+        let (entity_name, entity_java, repo_name, repo_java) =
+            generate_jpa_entity_and_repo(&default_pkg, &table_ref.table, &schema);
+        let base_pkg_dir = default_pkg.replace('.', "/");
+        let entity_path = format!("src/main/java/{base_pkg_dir}/entity/{entity_name}.java");
+        let repo_path = format!("src/main/java/{base_pkg_dir}/repository/{repo_name}.java");
+
+        match project.write_file(&entity_path, &entity_java) {
+            Ok(()) => {
+                let _ = project.write_file(&repo_path, &repo_java);
+                let _ = host::open_location(&format!("{root}/{entity_path}"), 0, 0);
+                host::notify(
+                    NotificationLevel::Info,
+                    "Spring Data JPA",
+                    &if zh {
+                        format!("已根据表 `{}` 生成 `{entity_name}` 与 `{repo_name}`。", table_ref.table)
+                    } else {
+                        format!("Generated `{entity_name}` and `{repo_name}` from table `{}`.", table_ref.table)
+                    },
+                );
+                Ok(Some(entity_path))
+            }
+            Err(Error::Denied(_)) => {
+                let _ = host::open_content_tab(&ContentTab {
+                    key: format!("jpa-{}", table_ref.table),
+                    title: format!("{entity_name}.java"),
+                    file_name: Some(format!("{entity_name}.java")),
+                    language: Some("java".to_owned()),
+                    content: format!("// {entity_path}\n{entity_java}\n\n// {repo_path}\n{repo_java}"),
+                    read_only: true,
+                    actions: Vec::new(),
+                });
+                let _ = host::notify_with_actions(
+                    NotificationLevel::Warning,
+                    "Spring Data JPA",
+                    &if zh {
+                        "需要 project.write 权限才能直接写入项目文件，已在预览标签页打开生成代码。".to_owned()
+                    } else {
+                        "Grant `project.write` to write files directly into the project; opened preview tab instead.".to_owned()
+                    },
+                    &[NotificationAction::new(
+                        if zh { "权限设置..." } else { "Permissions…" },
+                        "open-permissions",
+                    )],
+                );
+                Ok(Some(entity_name))
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn push_snapshot_to_webview(&mut self, root: Option<&str>) {
@@ -1572,9 +1712,26 @@ impl Plugin for SpringPlugin {
         }
         if ctx.has("events") {
             let _ = host::subscribe(EventKind::FileSaved);
-            let _ = host::subscribe(EventKind::FilesChanged);
+            let _ = host::subscribe_paths_with_options(
+                "files-changed",
+                &SubscriptionOptions {
+                    globs: vec![
+                        "**/*.java".to_owned(),
+                        "**/*.kt".to_owned(),
+                        "**/*.xml".to_owned(),
+                        "**/application*.yml".to_owned(),
+                        "**/application*.yaml".to_owned(),
+                        "**/application*.properties".to_owned(),
+                        "**/pom.xml".to_owned(),
+                        "**/build.gradle*".to_owned(),
+                    ],
+                    debounce_ms: Some(350),
+                },
+            );
             let _ = host::subscribe(EventKind::SettingsChanged);
             let _ = host::subscribe(EventKind::EditorFocused);
+            let _ = host::subscribe(EventKind::CaretMoved);
+            let _ = host::subscribe(EventKind::ProjectClosed);
         }
         self.sync_console_rules();
         if ctx.has("project.read")
@@ -1601,6 +1758,7 @@ impl Plugin for SpringPlugin {
                         && let Ok(root) = project.root()
                         && let Ok(text) = project.read_file(path)
                     {
+                        self.sync_profile_decorations(path, detect_language_from_path(path), &text);
                         self.cache.update_file_lazy(
                             &root,
                             path,
@@ -1656,9 +1814,55 @@ impl Plugin for SpringPlugin {
                     if let Some(p) = host::project_of(path)
                         && let Ok(root) = p.root()
                     {
+                        if let Ok(text) = p.read_file(path) {
+                            self.sync_profile_decorations(path, detect_language_from_path(path), &text);
+                        }
                         self.last_project_root = Some(root);
                         self.update_status_bar(self.last_project_root.as_deref());
                     }
+                }
+                Event::Other { kind, data } if kind == "caret-moved" => {
+                    if let Ok(v) = serde_json::from_str::<Value>(data)
+                        && let Some(path) = v.get("path").and_then(Value::as_str)
+                    {
+                        let pos_val = v.get("position").unwrap_or(&v);
+                        let line = pos_val
+                            .get("line")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0) as u32;
+                        let character = pos_val
+                            .get("character")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0) as u32;
+                        let pos = Position::new(line, character);
+                        let root = self.project_root_for_path(path);
+                        if let Some(m) = self.cache.projects.get(&root)
+                            && let Some(facts) = m.files.get(path)
+                            && let Some(bean) = facts
+                                .beans
+                                .iter()
+                                .find(|b| position_contains(b.decl_range, pos) || b.line == pos.line)
+                        {
+                            let _ = host::post_view_message(
+                                "spring",
+                                &json!({
+                                    "op": "scroll-to-bean",
+                                    "beanId": bean.id,
+                                    "path": path,
+                                    "line": line,
+                                })
+                                .to_string(),
+                            );
+                        }
+                    }
+                }
+                Event::ProjectClosed(closed_root) => {
+                    self.cache.projects.remove(closed_root);
+                    if self.last_project_root.as_deref() == Some(closed_root.as_str()) {
+                        self.last_project_root = None;
+                    }
+                    self.runtime_instances
+                        .retain(|i| i.project_root.as_deref() != Some(closed_root.as_str()));
                 }
                 Event::Other { kind, .. } if kind == "settings-changed" => {
                     settings_dirty = true;
@@ -1712,7 +1916,18 @@ impl Plugin for SpringPlugin {
                 let root = self.ensure_active_scanned(Some(ctx), false, false);
                 self.probe_runtime(root.as_deref());
                 host::refresh_view("spring-services");
-                self.open_webview_tab("runtime", json!({ "instanceId": arg }), Some(ctx));
+                let inst_arg = arg
+                    .and_then(|raw| {
+                        let t = raw.trim();
+                        if t.starts_with('{') {
+                            serde_json::from_str::<Value>(t)
+                                .ok()
+                                .and_then(|v| v.get("id").and_then(Value::as_str).map(str::to_owned))
+                        } else {
+                            Some(t.to_owned())
+                        }
+                    });
+                self.open_webview_tab("runtime", json!({ "instanceId": inst_arg }), Some(ctx));
                 Ok(None)
             }
             "refresh-index" => {
@@ -1840,7 +2055,10 @@ impl Plugin for SpringPlugin {
                     }
                 }
             }
-            "connect-actuator" => self.cmd_connect_actuator(ctx, arg),
+            "connect-actuator" => {
+                let clean_arg = arg.filter(|raw| !raw.trim_start().starts_with('{'));
+                self.cmd_connect_actuator(ctx, clean_arg)
+            }
             "refresh-runtime" => {
                 let root = self.ensure_active_scanned(Some(ctx), false, false);
                 self.probe_runtime(root.as_deref());
@@ -1853,8 +2071,23 @@ impl Plugin for SpringPlugin {
                     let root = self.ensure_active_scanned(Some(ctx), false, false);
                     self.probe_runtime(root.as_deref());
                 }
-                let clean_id = arg.map(|a| a.strip_prefix("app:").unwrap_or(a));
+                let clean_id = arg.map(|a| {
+                    let t = a.trim();
+                    let raw_id = if t.starts_with('{') {
+                        serde_json::from_str::<Value>(t)
+                            .ok()
+                            .and_then(|v| v.get("id").and_then(Value::as_str).map(str::to_owned))
+                            .unwrap_or_else(|| t.to_owned())
+                    } else {
+                        t.to_owned()
+                    };
+                    raw_id
+                        .strip_prefix("app:")
+                        .unwrap_or(&raw_id)
+                        .to_owned()
+                });
                 let target = clean_id
+                    .as_deref()
                     .and_then(|id| self.runtime_instances.iter().find(|i| i.id == id))
                     .or_else(|| self.runtime_instances.first());
                 let url = if let Some(inst) = target {
@@ -1899,6 +2132,15 @@ impl Plugin for SpringPlugin {
                     },
                 );
                 Ok(Some(next.to_string()))
+            }
+            "generate-jpa-entity" => self.cmd_generate_jpa_entity(ctx, arg),
+            "open-settings" => {
+                host::open_settings(None)?;
+                Ok(None)
+            }
+            "open-permissions" => {
+                host::open_permissions()?;
+                Ok(None)
             }
             _ => Err(Error::NotFound(format!("Unknown command: {id}"))),
         }
@@ -2025,6 +2267,16 @@ impl Providers for SpringPlugin {
     ) -> Vec<CompletionItem> {
         let prof = self.doc_profile(&doc.path, &doc.language, &doc.text);
         providers::completion(&mut self.cache, doc, at, trigger, prof.as_deref())
+    }
+
+    fn completion_list(
+        &mut self,
+        doc: &ProviderDoc,
+        at: Position,
+        trigger: Option<&str>,
+    ) -> CompletionList {
+        let prof = self.doc_profile(&doc.path, &doc.language, &doc.text);
+        providers::completion_list(&mut self.cache, doc, at, trigger, prof.as_deref())
     }
 
     fn code_actions(&mut self, doc: &ProviderDoc, selection: Range) -> Vec<CodeAction> {
@@ -2161,6 +2413,107 @@ impl FileActions for SpringPlugin {
     }
 }
 
+impl RunAnything for SpringPlugin {
+    fn suggest(&mut self, project: &str, prefix: &str, text: &str) -> Vec<RunAnythingItem> {
+        let trimmed = text.trim();
+        let query = trimmed
+            .strip_prefix(prefix)
+            .unwrap_or(trimmed)
+            .trim()
+            .to_ascii_lowercase();
+        let mut items = Vec::new();
+        for (cmd, desc) in [
+            ("graph", "Open Spring Beans & Dependency Graph"),
+            ("endpoints", "Open Spring Endpoints Explorer"),
+            ("config", "Open Spring Boot Config & Profiles"),
+            ("data", "Open Spring Data JPA, SpEL & Cron"),
+            ("runtime", "Open Runtime & Actuator Monitor"),
+            ("refresh", "Refresh Spring Project Index"),
+            ("settings", "Open Spring Settings"),
+        ] {
+            let line = format!("{prefix} {cmd}");
+            if query.is_empty() || line.to_ascii_lowercase().contains(&query) {
+                items.push(RunAnythingItem {
+                    label: cmd.to_owned(),
+                    detail: Some(desc.to_owned()),
+                    line: Some(line),
+                });
+            }
+        }
+        if let Some(m) = self.cache.projects.get(project) {
+            for prof in m.all_profiles() {
+                let line = format!("{prefix} profile {prof}");
+                if query.is_empty() || line.to_ascii_lowercase().contains(&query) {
+                    items.push(RunAnythingItem {
+                        label: format!("profile {prof}"),
+                        detail: Some("Switch active Spring profile".to_owned()),
+                        line: Some(line),
+                    });
+                }
+            }
+        }
+        items.truncate(100);
+        items
+    }
+
+    fn run(&mut self, project: &str, prefix: &str, line: &str) -> bool {
+        let trimmed = line.trim();
+        let rest = trimmed.strip_prefix(prefix).unwrap_or(trimmed).trim();
+        let (sub, arg) = match rest.split_once(char::is_whitespace) {
+            Some((s, a)) => (s.trim().to_ascii_lowercase(), a.trim()),
+            None => (rest.to_ascii_lowercase(), ""),
+        };
+        match sub.as_str() {
+            "" | "graph" | "beans" => {
+                self.open_webview_tab("beans", json!({}), None);
+                true
+            }
+            "endpoints" => {
+                self.open_webview_tab("endpoints", json!({}), None);
+                true
+            }
+            "config" => {
+                self.open_webview_tab("config", json!({}), None);
+                true
+            }
+            "data" => {
+                self.open_webview_tab("data", json!({}), None);
+                true
+            }
+            "runtime" | "actuator" => {
+                self.probe_runtime(Some(project));
+                self.open_webview_tab("runtime", json!({}), None);
+                true
+            }
+            "profile" => {
+                if !arg.is_empty() {
+                    self.set_profile(Some(project.to_owned()), Some(arg.to_owned()));
+                    true
+                } else {
+                    self.open_webview_tab("config", json!({}), None);
+                    true
+                }
+            }
+            "refresh" => {
+                if let Some(p) = host::project_of(project) {
+                    let _ = self.ensure_project_scanned(&p, true, false);
+                    host::refresh_view("spring-services");
+                    self.push_snapshot_to_webview(Some(project));
+                }
+                true
+            }
+            "settings" => {
+                let _ = host::open_settings(None);
+                true
+            }
+            _ => {
+                self.open_webview_tab("beans", json!({}), None);
+                true
+            }
+        }
+    }
+}
+
 #[allow(dead_code)]
 fn _keep_unused_imports(_: BTreeSet<String>) {}
 
@@ -2170,6 +2523,7 @@ register_plugin!(
     details,
     indexing,
     providers,
+    completion_list,
     hover,
     inlay_hints,
     diagnostics,
@@ -2177,7 +2531,8 @@ register_plugin!(
     search,
     language_features,
     injections,
-    file_actions
+    file_actions,
+    run_anything
 );
 
 #[cfg(test)]
@@ -2294,7 +2649,13 @@ public interface RemoteClient {
             mock.status_items()
                 .get(STATUS_BAR_ID)
                 .map(|s| s.text.as_str()),
-            Some("Spring: dev")
+            Some("")
+        );
+        assert!(
+            mock.status_items()
+                .get(STATUS_BAR_ID)
+                .and_then(|s| s.tooltip.as_deref())
+                .is_some_and(|t| t.contains("dev"))
         );
         assert!(mock.storage().contains_key(STORAGE_PROFILES_KEY));
     }
@@ -2430,7 +2791,7 @@ public interface RemoteClient {
             openidea_plugin::views::Body::Message(_)
         ));
 
-        // Inject a demo Main Boot app to verify tree + details rendering
+        // Inject a demo Main Boot app: disabled by default (showStaticBootAppsInServices=false), enabled on opt-in
         let boot_app =
             "package com.example.demo;\n@SpringBootApplication\npublic class DemoApplication {}\n";
         mock.add_file(
@@ -2438,6 +2799,12 @@ public interface RemoteClient {
             boot_app,
         );
         plugin.run_command("refresh-index", &inv, None).unwrap();
+        let view_default = plugin.render("spring-services", None, &inv).unwrap();
+        assert!(matches!(
+            view_default.body,
+            openidea_plugin::views::Body::Message(_)
+        ));
+        mock.set_setting("showStaticBootAppsInServices", "true");
         let view2 = plugin.render("spring-services", None, &inv).unwrap();
         assert!(matches!(view2.body, openidea_plugin::views::Body::Tree(ref t) if !t.is_empty()));
 
@@ -2690,6 +3057,7 @@ public interface RemoteClient {
                 created: Vec::new(),
                 modified: paths.clone(),
                 removed: vec![removed_path.clone()],
+                ..Default::default()
             })],
             &inv,
         );
@@ -2732,5 +3100,136 @@ public interface RemoteClient {
         );
         assert!(!beans2.iter().any(|b| b["className"] == "RemovedSvc"));
         assert!(plugin.cache.projects.get("/project").unwrap().scanned);
+    }
+
+    #[test]
+    fn mock_host_spring_api21_dedup_jpa_gen_completion_list_caret_and_run_anything() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "database.schema",
+            "editor.read",
+            "storage",
+            "events",
+        ]);
+        seed_project(&mock);
+        let mut plugin = SpringPlugin::default();
+        let inv = mock.invocation();
+
+        // 1. Java bean gutter/marker deduplication defaults to false (keeps Qualifier & Kotlin active)
+        let java_svc = IndexDoc {
+            path: "/project/src/main/java/com/example/demo/PlainSvc.java".into(),
+            text: "package com.example.demo;\n@Service\npublic class PlainSvc { @Autowired OtherRepo repo; }\n".into(),
+            symbols: Vec::new(),
+        };
+        mock.add_file(&java_svc.path, &java_svc.text);
+        let edges_default = plugin.index(&java_svc);
+        assert!(
+            !edges_default
+                .markers
+                .iter()
+                .any(|m| m.key.starts_with("bean-inject#") || m.key.starts_with("bean-def#")),
+            "Java plain bean markers must be suppressed when showJavaBeanGutterMarkers is false"
+        );
+        let java_lang_doc = LangDoc {
+            path: java_svc.path.clone(),
+            language: "java".into(),
+            version: 1,
+            text: java_svc.text.clone(),
+        };
+        assert!(plugin.gutter_actions(&java_lang_doc).is_empty());
+
+        mock.set_setting("showJavaBeanGutterMarkers", "true");
+        let edges_enabled = plugin.index(&java_svc);
+        assert!(edges_enabled
+            .markers
+            .iter()
+            .any(|m| m.key.starts_with("bean-inject#")));
+        assert!(!plugin.gutter_actions(&java_lang_doc).is_empty());
+
+        // 2. Database table schema -> JPA Entity & Repository generation
+        let tbl = DatabaseTableRef {
+            source_id: "pg-main".into(),
+            catalog: None,
+            schema: "public".into(),
+            table: "customer_orders".into(),
+        };
+        mock.set_database_table_schema(
+            "/project",
+            &tbl,
+            openidea_plugin::DatabaseTableSchema {
+                comment: Some("Orders".into()),
+                columns: vec![
+                    openidea_plugin::DatabaseColumn {
+                        name: "id".into(),
+                        data_type: "BIGINT".into(),
+                        nullable: false,
+                        default_value: None,
+                        primary_key: true,
+                        comment: None,
+                    },
+                    openidea_plugin::DatabaseColumn {
+                        name: "total_amount".into(),
+                        data_type: "DECIMAL(10,2)".into(),
+                        nullable: false,
+                        default_value: None,
+                        primary_key: false,
+                        comment: None,
+                    },
+                ],
+                indexes: Vec::new(),
+                foreign_keys: Vec::new(),
+            },
+        );
+        let gen_res = plugin
+            .run_command("generate-jpa-entity", &inv, Some(&serde_json::to_string(&tbl).unwrap()))
+            .unwrap()
+            .unwrap();
+        assert!(gen_res.contains("CustomerOrders.java"));
+        let proj = host::project_of("/project").unwrap();
+        let entity_code = proj
+            .read_file("src/main/java/com/example/demo/entity/CustomerOrders.java")
+            .unwrap();
+        assert!(entity_code.contains("@Entity"));
+        assert!(entity_code.contains("private BigDecimal totalAmount;"));
+        let repo_code = proj
+            .read_file("src/main/java/com/example/demo/repository/CustomerOrdersRepository.java")
+            .unwrap();
+        assert!(repo_code.contains("JpaRepository<CustomerOrders, Long>"));
+
+        // 3. completion_list + RunAnything + CaretMoved + ProjectClosed
+        let comp_doc = ProviderDoc {
+            path: "/project/src/main/java/com/example/demo/OrderService.java".into(),
+            language: "java".into(),
+            version: 1,
+            text: "@Profile(\"".into(),
+        };
+        let comp_list = plugin.completion_list(&comp_doc, Position::new(0, 10), None);
+        assert!(comp_list.incomplete);
+
+        let suggestions = plugin.suggest("/project", "spring", "spring graph");
+        assert!(suggestions.iter().any(|i| i.line.as_deref() == Some("spring graph")));
+
+        plugin.handle_events(
+            &[Event::Other {
+                kind: "caret-moved".to_owned(),
+                data: json!({
+                    "path": "/project/src/main/java/com/example/demo/PlainSvc.java",
+                    "position": { "line": 2, "character": 15 }
+                })
+                .to_string(),
+            }],
+            &inv,
+        );
+        assert!(mock
+            .view_messages()
+            .iter()
+            .any(|(v, m)| v == "spring" && m.contains(r#""op":"scroll-to-bean""#)));
+
+        plugin.handle_events(
+            &[Event::ProjectClosed("/project".to_owned())],
+            &inv,
+        );
+        assert!(!plugin.cache.projects.contains_key("/project"));
     }
 }

@@ -5,7 +5,27 @@
       "title": "Display language",
       "description": "UI language for the Spring panel. Use auto to follow OpenIDEA's UI language.",
       "enum": ["auto", "en", "zh-CN"],
+      "enumOptions": [
+        { "value": "auto", "label": "Auto (Follow OpenIDEA)" },
+        { "value": "en", "label": "English" },
+        { "value": "zh-CN", "label": "简体中文" }
+      ],
+      "presentation": "segmented",
       "default": "auto",
+      "group": "General"
+    },
+    "showJavaBeanGutterMarkers": {
+      "type": "boolean",
+      "title": "Show Java Bean gutter markers (legacy duplicate)",
+      "description": "Also emit Java Bean injection/definition gutter markers. Disabled by default to avoid duplicating OpenIDEA's built-in Java Spring gutter icons; Kotlin, XML, @Qualifier, Events, and Properties markers stay active.",
+      "default": false,
+      "group": "General"
+    },
+    "showStaticBootAppsInServices": {
+      "type": "boolean",
+      "title": "Show static @SpringBootApplication entries in Services",
+      "description": "List offline @SpringBootApplication entrypoints in the Spring Boot Services view. Disabled by default to complement OpenIDEA's built-in Services run configurations.",
+      "default": false,
       "group": "General"
     },
     "defaultProfile": {
@@ -27,6 +47,7 @@
       "title": "Show @Value resolved hints",
       "description": "Display resolved effective configuration values inline next to @Value expressions.",
       "default": true,
+      "when": { "key": "inlayHintsEnabled", "equals": true },
       "group": "Editor Assistance"
     },
     "showBeanInlayHints": {
@@ -34,6 +55,7 @@
       "title": "Show Bean wiring hints",
       "description": "Display target Bean implementations inline next to injection fields and parameters.",
       "default": true,
+      "when": { "key": "inlayHintsEnabled", "equals": true },
       "group": "Editor Assistance"
     },
     "showEndpointInlayHints": {
@@ -41,6 +63,7 @@
       "title": "Show full route inlay hints",
       "description": "Display full resolved HTTP paths (including class prefix and context-path) on endpoint methods.",
       "default": true,
+      "when": { "key": "inlayHintsEnabled", "equals": true },
       "group": "Editor Assistance"
     },
     "showCronInlayHints": {
@@ -48,6 +71,7 @@
       "title": "Show @Scheduled cron hints",
       "description": "Display human-readable schedule descriptions next to 6-field Spring cron expressions.",
       "default": true,
+      "when": { "key": "inlayHintsEnabled", "equals": true },
       "group": "Editor Assistance"
     },
     "diagnosticsEnabled": {
@@ -62,6 +86,7 @@
       "title": "Warn on @Autowired field injection",
       "description": "Highlight field injection with a quick fix to convert to constructor injection.",
       "default": true,
+      "when": { "key": "diagnosticsEnabled", "equals": true },
       "group": "Inspections"
     },
     "warnUnknownProperties": {
@@ -69,6 +94,7 @@
       "title": "Warn on unknown Spring Boot properties",
       "description": "Report unrecognized keys in application.yml/.properties outside @ConfigurationProperties or metadata.",
       "default": true,
+      "when": { "key": "diagnosticsEnabled", "equals": true },
       "group": "Inspections"
     },
     "consoleHighlighting": {

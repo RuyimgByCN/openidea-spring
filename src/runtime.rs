@@ -427,7 +427,9 @@ pub fn render_services_view(
         );
     }
 
-    if let Some(m) = model {
+    let show_static_apps =
+        openidea_plugin::host::setting_bool("showStaticBootAppsInServices").unwrap_or(false);
+    if show_static_apps && let Some(m) = model {
         for b in m.all_beans() {
             if b.stereotype == BeanStereotype::SpringBootApplication {
                 let already_running = instances.iter().any(|i| {

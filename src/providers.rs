@@ -6,7 +6,7 @@ use crate::parser_config::{config_entry_at, properties_to_yaml, yaml_to_properti
 use crate::parser_java::convert_field_injection_to_constructor_at;
 use crate::text_util::{LineIndex, normalize_relaxed_key, position_contains, word_at};
 use openidea_plugin::providers::{
-    CodeAction, CompletionItem, CompletionKind, Document, LineMarker,
+    CodeAction, CompletionItem, CompletionKind, CompletionList, Document, LineMarker,
 };
 use openidea_plugin::{ContentTab, Error, Location, PickItem, Position, Range, TextEdit, host};
 use std::collections::BTreeSet;
@@ -253,6 +253,22 @@ pub fn completion(
     }
 
     Vec::new()
+}
+
+pub fn completion_list(
+    cache: &mut ProjectCache,
+    doc: &Document,
+    at: Position,
+    trigger: Option<&str>,
+    active_profile: Option<&str>,
+) -> CompletionList {
+    let mut items = completion(cache, doc, at, trigger, active_profile);
+    let incomplete = items.len() > 80
+        || (matches!(doc.language.as_str(), "java" | "kotlin") && !items.is_empty());
+    if items.len() > 80 {
+        items.truncate(80);
+    }
+    CompletionList { items, incomplete }
 }
 
 fn metadata_index(model: &SpringProjectModel) -> MetadataIndex {
