@@ -1,3 +1,7 @@
+## 0.2.2（适配 OpenIDEA API 1.20）
+
+- 基于已发布的 OpenIDEA `v0.1.57`（`engines.openidea = "^1.20"`）重新编译并签名打包以适配插件市场，完整保留 `0.2.1` 的稳定性修复与大规模工作区性能优化。
+
 ## 0.2.1（适配 OpenIDEA API 1.21）
 
 - 修复打开非 Spring 的 YAML、`.properties` 或未命名文件时 `ProjectCache::model_for_doc` 触发 `expect("inserted above")` panic 并导致并发导航索引失败的问题。

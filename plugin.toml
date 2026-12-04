@@ -1,17 +1,17 @@
 id = "ruyimg.spring"
 name = "Spring & Spring Boot"
-version = "0.2.1"
+version = "0.2.2"
 description = "IntelliJ IDEA-aligned Spring & Spring Boot developer suite for OpenIDEA (zero duplication of built-in IDE Spring features): Bean DI index & interactive Dependency Graph, Core/Web/Data/Config/SpEL/Cron inspections & quick fixes, Constructor Injection refactoring, Spring Boot Config completion/hover/profile diff/YAML↔Properties converter, WebFlux & @HttpExchange endpoints, Spring Data JPA derived query engine & @Query SQL injection, 6-field Cron explainer, Services tool window, Actuator monitor, optional pure-Java Runtime Probe Agent, Console log highlighting, Datasource sync, and Spring templates."
 description-file = "DESCRIPTION.md"
 authors = ["ruyimg"]
 homepage = "https://github.com/RuyimgByCN/openidea-spring"
 license = "Apache-2.0"
-change-notes = "0.2.1 — Fixed non-Spring YAML/Properties panic in ProjectCache::model_for_doc (preventing navigation indexing crashes), added two-tier indexing with native search_text discovery and single-pass prefilters for 100k-file workspaces, cached metadata & effective properties, and added focused dependency graph subsetting & paginated lists in the WebView UI."
+change-notes = "0.2.2 — Rebuilt against released OpenIDEA v0.1.57 (Plugin API 1.20) for marketplace compatibility; includes all 0.2.1 fixes (non-Spring YAML/Properties panic fix, 100k-file two-tier indexing, cached metadata & effective properties, focused graph subsetting & paginated WebView lists)."
 change-notes-file = "CHANGELOG.md"
 categories = ["frameworks", "tools"]
 icon = "icons/spring.svg"
 icon-dark = "icons/spring_dark.svg"
-engines.openidea = "^1.21"
+engines.openidea = "^1.20"
 wasm = "dist/plugin.wasm"
 activation = [
   "on-view:spring",
@@ -101,8 +101,7 @@ title = "Spring Config"
 
 [[contributes.statusBar]]
 id = "spring-profile"
-icon = "icons/spring.svg"
-iconDark = "icons/spring_dark.svg"
+text = "Spring"
 tooltip = "Spring Active Profile & Tools"
 command = "switch-profile"
 align = "right"
@@ -443,16 +442,6 @@ command = "refresh-runtime"
 [[contributes.menus]]
 menu = "services.toolbar"
 command = "open-runtime"
-
-[[contributes.menus]]
-menu = "runConsole.toolbar"
-command = "open-runtime-browser"
-when = "runKind == 'java' || runKind == 'kotlin'"
-
-[[contributes.menus]]
-menu = "runConsole.toolbar"
-command = "toggle-console-highlight"
-when = "runKind == 'java' || runKind == 'kotlin'"
 
 # --- Keymaps ---
 

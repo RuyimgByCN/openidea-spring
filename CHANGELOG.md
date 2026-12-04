@@ -1,3 +1,7 @@
+## 0.2.2 (OpenIDEA API 1.20)
+
+- Rebuilt and re-signed against released OpenIDEA `v0.1.57` (`engines.openidea = "^1.20"`) for marketplace compatibility while retaining all `0.2.1` stability fixes and large-workspace optimizations.
+
 ## 0.2.1 (OpenIDEA API 1.21)
 
 - Fixed `ProjectCache::model_for_doc` / `model_for_doc_with_graph` panic (`expect("inserted above")`) on non-Spring YAML, `.properties`, and untitled documents that crashed the plugin and interrupted concurrent navigation indexing.

@@ -2606,13 +2606,14 @@ impl RunAnything for SpringPlugin {
 #[allow(dead_code)]
 fn _keep_unused_imports(_: BTreeSet<String>) {}
 
+// Keep `providers` and `completion_list` ordered so wit-bindgen 0.63 emits
+// `editor-providers` metadata before `completion-list-exports` during linking.
 register_plugin!(
     SpringPlugin,
+    providers,
     views,
     details,
     indexing,
-    providers,
-    completion_list,
     hover,
     inlay_hints,
     diagnostics,
@@ -2621,7 +2622,8 @@ register_plugin!(
     language_features,
     injections,
     file_actions,
-    run_anything
+    run_anything,
+    completion_list
 );
 
 #[cfg(test)]
