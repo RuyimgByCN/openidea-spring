@@ -761,13 +761,12 @@ fn insert_prop_node(
                 ));
             };
             if path.len() == 1 {
-                if map.contains_key(k) {
-                    if let Some(PropNode::Map(_) | PropNode::Seq(_)) = map.get(k) {
+                if map.contains_key(k)
+                    && let Some(PropNode::Map(_) | PropNode::Seq(_)) = map.get(k) {
                         return Err(format!(
                             "Property key '{full_key}' conflicts with nested entries"
                         ));
                     }
-                }
                 map.insert(k.clone(), PropNode::Scalar(value));
                 Ok(())
             } else {

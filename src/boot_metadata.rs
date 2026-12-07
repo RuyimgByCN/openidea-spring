@@ -464,13 +464,12 @@ pub fn validate_property_value(meta: &PropMeta, value: &str) -> Option<String> {
     if (ty.ends_with("Integer") || ty == "int" || ty.ends_with("Long") || ty == "long") && v.parse::<i64>().is_err() {
         return Some(format!("Expected integer value for `{}` (got `{v}`)", meta.name));
     }
-    if meta.name == "server.port" || meta.name == "management.server.port" {
-        if let Ok(port) = v.parse::<i64>()
+    if (meta.name == "server.port" || meta.name == "management.server.port")
+        && let Ok(port) = v.parse::<i64>()
             && !(0..=65535).contains(&port)
         {
             return Some(format!("Port `{port}` is out of range (0..=65535)"));
         }
-    }
     if !meta.allowed_values.is_empty()
         && !meta.name.ends_with("exposure.include")
         && !meta

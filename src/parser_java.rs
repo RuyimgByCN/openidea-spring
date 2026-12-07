@@ -233,6 +233,7 @@ fn resolve_fqn(package: &str, imports: &BTreeMap<String, String>, name: &str) ->
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_class(
     path: &str,
     text: &str,
@@ -527,7 +528,7 @@ fn process_class(
     let class_mapping_ann = find_ann(&cls.annotations, "RequestMapping")
         .or_else(|| find_ann(&cls.annotations, "HttpExchange"));
     let class_base_paths = class_mapping_ann
-        .map(|a| extract_mapping_paths(a))
+        .map(extract_mapping_paths)
         .filter(|v| !v.is_empty())
         .or_else(|| feign_ann.and_then(|a| extract_string_attr(a, &["path"]).map(|p| vec![p])))
         .unwrap_or_else(|| vec![String::new()]);
@@ -687,8 +688,8 @@ fn process_class(
         }
 
         // 3. Endpoints: MVC, HTTP Exchange, FeignClient
-        if class_is_controller || class_is_http_exchange || feign_ann.is_some() {
-            if let Some((ep_kind, methods, own_paths, consumes, produces)) =
+        if (class_is_controller || class_is_http_exchange || feign_ann.is_some())
+            && let Some((ep_kind, methods, own_paths, consumes, produces)) =
                 extract_method_endpoint(m, class_is_http_exchange, feign_ann.is_some())
             {
                 let mut path_vars = Vec::new();
@@ -740,7 +741,6 @@ fn process_class(
                     }
                 }
             }
-        }
 
         // 4. @EventListener / @TransactionalEventListener
         if let Some(ev_ann) = find_ann(&m.annotations, "EventListener")
@@ -855,6 +855,7 @@ fn process_class(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_method_body(
     path: &str,
     text: &str,
@@ -1070,6 +1071,7 @@ fn first_string_literal_with_offsets(slice: &str, base: usize) -> Option<(String
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_injection(
     path: &str,
     text: &str,
@@ -1176,15 +1178,14 @@ fn extract_ann_value_and_links(
                 line: range.start.line,
             });
         }
-    } else if ann.name == "PropertySource" || ann.name == "PropertySources" {
-        if let Some((loc, range)) = extract_string_attr_with_range(text, idx, ann, &["value"]) {
+    } else if (ann.name == "PropertySource" || ann.name == "PropertySources")
+        && let Some((loc, range)) = extract_string_attr_with_range(text, idx, ann, &["value"]) {
             facts.link_targets.push(LinkTargetSite {
                 raw_target: loc,
                 range,
                 file: path.to_owned(),
             });
         }
-    }
 }
 
 fn extract_value_annotation_site(
@@ -1368,11 +1369,10 @@ fn extract_conditions(anns: &[ParsedAnnotation]) -> Vec<String> {
 }
 
 fn extract_required(anns: &[ParsedAnnotation]) -> bool {
-    if let Some(a) = find_ann(anns, "Autowired") {
-        if a.raw_args.contains("required = false") || a.raw_args.contains("required=false") {
+    if let Some(a) = find_ann(anns, "Autowired")
+        && (a.raw_args.contains("required = false") || a.raw_args.contains("required=false")) {
             return false;
         }
-    }
     true
 }
 
@@ -1397,7 +1397,7 @@ fn detect_repository_super(
         if REPO_BASES.contains(&base.as_str())
             && let Some(start_gen) = sup.find('<')
             && let Some(end_gen) = sup.rfind('>')
-            && start_gen + 1 <= end_gen
+            && start_gen < end_gen
         {
             let inner = &sup[start_gen + 1..end_gen];
             if let Some((e, id)) = inner.split_once(',') {
@@ -1408,17 +1408,19 @@ fn detect_repository_super(
     None
 }
 
-fn extract_method_endpoint(
-    m: &MemberDecl,
-    class_http_exchange: bool,
-    class_feign: bool,
-) -> Option<(
+type MethodEndpointInfo = (
     EndpointKind,
     Vec<String>,
     Vec<String>,
     Option<String>,
     Option<String>,
-)> {
+);
+
+fn extract_method_endpoint(
+    m: &MemberDecl,
+    class_http_exchange: bool,
+    class_feign: bool,
+) -> Option<MethodEndpointInfo> {
     let mapping_defs = [
         ("GetMapping", "GET", EndpointKind::Mvc),
         ("PostMapping", "POST", EndpointKind::Mvc),
@@ -1892,13 +1894,12 @@ fn find_top_classes(text: &str, is_kotlin: bool, idx: &LineIndex) -> Vec<ClassHe
             i += 1;
             continue;
         }
-        if c == b'@' {
-            if let Some(ann) = read_annotation(text, i) {
+        if c == b'@'
+            && let Some(ann) = read_annotation(text, i) {
                 i = ann.end_byte;
                 pending_anns.push(ann);
                 continue;
             }
-        }
         if c.is_ascii_alphabetic() || c == b'_' {
             let word_start = i;
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
@@ -2131,8 +2132,8 @@ fn parse_members(
             i = next;
             continue;
         }
-        if c == b'@' {
-            if let Some(ann) = read_annotation(text, i) {
+        if c == b'@'
+            && let Some(ann) = read_annotation(text, i) {
                 if header_start.is_none() {
                     header_start = Some(ann.start_byte);
                 }
@@ -2140,9 +2141,8 @@ fn parse_members(
                 pending_anns.push(ann);
                 continue;
             }
-        }
-        if c == b'(' {
-            if let Some(close_p) = find_matching_delim(text, i, b'(', b')') {
+        if c == b'('
+            && let Some(close_p) = find_matching_delim(text, i, b'(', b')') {
                 // Method or constructor parameter list!
                 let params = parse_param_list(text, i + 1, close_p, is_kotlin, idx);
                 let decl_start = header_start.unwrap_or(i);
@@ -2221,7 +2221,6 @@ fn parse_members(
                 i = cur;
                 continue;
             }
-        }
         if c == b'=' || c == b';' || (is_kotlin && c == b'\n' && !header_tokens.is_empty()) {
             // Field declaration or end of statement
             if let Some((fname, ns, ne, ftype, type_range, is_priv, is_fin, is_stat, mod_range)) =
@@ -2308,8 +2307,8 @@ fn parse_members(
                 header_start = Some(i);
             }
             let tok_start = i;
-            if c == b'<' {
-                if let Some(close_g) = find_matching_delim(text, i, b'<', b'>') {
+            if c == b'<'
+                && let Some(close_g) = find_matching_delim(text, i, b'<', b'>') {
                     if let Some(last) = header_tokens.last_mut() {
                         last.0.push_str(&text[tok_start..=close_g]);
                         last.2 = close_g + 1;
@@ -2317,7 +2316,6 @@ fn parse_members(
                     i = close_g + 1;
                     continue;
                 }
-            }
             while i < body_end
                 && (b[i].is_ascii_alphanumeric()
                     || matches!(b[i], b'_' | b'.' | b'?' | b'[' | b']'))
@@ -2336,14 +2334,7 @@ fn parse_members(
     out
 }
 
-fn interpret_callable_header(
-    tokens: &[(String, usize, usize)],
-    class_name: &str,
-    kt_ret: &str,
-    is_kotlin: bool,
-    text: &str,
-    idx: &LineIndex,
-) -> Option<(
+type MethodHeaderInfo = (
     String,
     usize,
     usize,
@@ -2352,7 +2343,16 @@ fn interpret_callable_header(
     bool,
     bool,
     Option<Range>,
-)> {
+);
+
+fn interpret_callable_header(
+    tokens: &[(String, usize, usize)],
+    class_name: &str,
+    kt_ret: &str,
+    is_kotlin: bool,
+    text: &str,
+    idx: &LineIndex,
+) -> Option<MethodHeaderInfo> {
     if tokens.is_empty() {
         return None;
     }
@@ -2402,12 +2402,7 @@ fn interpret_callable_header(
     ))
 }
 
-fn interpret_field_header(
-    tokens: &[(String, usize, usize)],
-    is_kotlin: bool,
-    text: &str,
-    idx: &LineIndex,
-) -> Option<(
+type FieldHeaderInfo = (
     String,
     usize,
     usize,
@@ -2417,7 +2412,14 @@ fn interpret_field_header(
     bool,
     bool,
     Option<Range>,
-)> {
+);
+
+fn interpret_field_header(
+    tokens: &[(String, usize, usize)],
+    is_kotlin: bool,
+    text: &str,
+    idx: &LineIndex,
+) -> Option<FieldHeaderInfo> {
     if tokens.len() < 2 {
         return None;
     }
@@ -2431,8 +2433,8 @@ fn interpret_field_header(
 
     if is_kotlin {
         // `private val userRepo: UserRepository` or `lateinit var userRepo: UserRepository`
-        if let Some(colon_idx) = tokens.iter().position(|(t, _, _)| t == ":") {
-            if colon_idx >= 1 && colon_idx + 1 < tokens.len() {
+        if let Some(colon_idx) = tokens.iter().position(|(t, _, _)| t == ":")
+            && colon_idx >= 1 && colon_idx + 1 < tokens.len() {
                 let (name, ns, ne) = &tokens[colon_idx - 1];
                 let (ty, ts, te) = &tokens[colon_idx + 1];
                 return Some((
@@ -2447,7 +2449,6 @@ fn interpret_field_header(
                     mod_range,
                 ));
             }
-        }
         return None;
     }
 
@@ -2621,12 +2622,11 @@ fn field_decl_has_unsafe_syntax(text: &str, decl_start: usize, decl_end: usize) 
             continue;
         }
         let c = b[i];
-        if c == b'@' && paren == 0 && brace == 0 && bracket == 0 && angle == 0 {
-            if let Some(ann) = read_annotation(text, i) {
+        if c == b'@' && paren == 0 && brace == 0 && bracket == 0 && angle == 0
+            && let Some(ann) = read_annotation(text, i) {
                 i = ann.end_byte.min(end);
                 continue;
             }
-        }
         match c {
             b'(' => paren += 1,
             b')' => paren = paren.saturating_sub(1),

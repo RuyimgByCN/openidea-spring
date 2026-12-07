@@ -562,13 +562,106 @@ pub fn derived_method_completions(entity: &EntityDef) -> Vec<(String, String)> {
     out
 }
 
-fn to_pascal_case(raw: &str) -> String {
+fn escape_java_string_literal(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn is_java_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "abstract"
+            | "assert"
+            | "boolean"
+            | "break"
+            | "byte"
+            | "case"
+            | "catch"
+            | "char"
+            | "class"
+            | "const"
+            | "continue"
+            | "default"
+            | "do"
+            | "double"
+            | "else"
+            | "enum"
+            | "extends"
+            | "false"
+            | "final"
+            | "finally"
+            | "float"
+            | "for"
+            | "goto"
+            | "if"
+            | "implements"
+            | "import"
+            | "instanceof"
+            | "int"
+            | "interface"
+            | "long"
+            | "native"
+            | "new"
+            | "null"
+            | "package"
+            | "private"
+            | "protected"
+            | "public"
+            | "record"
+            | "return"
+            | "short"
+            | "static"
+            | "strictfp"
+            | "super"
+            | "switch"
+            | "synchronized"
+            | "this"
+            | "throw"
+            | "throws"
+            | "transient"
+            | "true"
+            | "try"
+            | "var"
+            | "void"
+            | "volatile"
+            | "while"
+            | "yield"
+            | "sealed"
+            | "permits"
+    )
+}
+
+fn pascal_parts(raw: &str) -> String {
     let mut out = String::new();
     for part in raw.split(|c: char| !c.is_ascii_alphanumeric()).filter(|s| !s.is_empty()) {
         out.push_str(&capitalize_first(&part.to_ascii_lowercase()));
     }
+    out
+}
+
+fn to_pascal_case(raw: &str) -> String {
+    let out = pascal_parts(raw);
     if out.is_empty() {
-        "GeneratedEntity".to_owned()
+        return "GeneratedEntity".to_owned();
+    }
+    let out = if out.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        format!("Entity{out}")
+    } else {
+        out
+    };
+    if is_java_keyword(&out) {
+        format!("{out}Entity")
     } else {
         out
     }
@@ -600,11 +693,22 @@ fn map_sql_type_to_java(sql_type: &str) -> (&'static str, Option<&'static str>) 
 }
 
 fn snake_to_lower_camel(raw: &str) -> String {
-    let pascal = to_pascal_case(raw);
+    let pascal = pascal_parts(raw);
+    if pascal.is_empty() {
+        return "field".to_owned();
+    }
+    if pascal.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        return format!("field{pascal}");
+    }
     let mut c = pascal.chars();
-    match c.next() {
+    let ident = match c.next() {
         Some(first) => format!("{}{}", first.to_lowercase(), c.as_str()),
-        None => "field".to_owned(),
+        None => return "field".to_owned(),
+    };
+    if is_java_keyword(&ident) {
+        format!("{ident}Value")
+    } else {
+        ident
     }
 }
 
@@ -620,8 +724,10 @@ pub fn generate_jpa_entity_and_repo(
     };
     let entity_name = to_pascal_case(table_name);
     let repo_name = format!("{entity_name}Repository");
+    let escaped_table_name = escape_java_string_literal(table_name);
 
     let mut extra_imports = std::collections::BTreeSet::new();
+    let mut used_fields = std::collections::HashSet::new();
     let mut pk_type = "Long".to_owned();
     let mut fields_code = String::new();
     let mut methods_code = String::new();
@@ -631,7 +737,14 @@ pub fn generate_jpa_entity_and_repo(
         if let Some(imp) = import_path {
             extra_imports.insert(imp.to_owned());
         }
-        let field_name = snake_to_lower_camel(&col.name);
+        let base_field = snake_to_lower_camel(&col.name);
+        let mut field_name = base_field.clone();
+        let mut suffix = 2usize;
+        while !used_fields.insert(field_name.clone()) {
+            field_name = format!("{base_field}{suffix}");
+            suffix += 1;
+        }
+        let escaped_col_name = escape_java_string_literal(&col.name);
         if col.primary_key {
             pk_type = jtype.to_owned();
             fields_code.push_str("    @Id\n");
@@ -641,11 +754,10 @@ pub fn generate_jpa_entity_and_repo(
         }
         if !col.nullable {
             fields_code.push_str(&format!(
-                "    @Column(name = \"{}\", nullable = false)\n",
-                col.name
+                "    @Column(name = \"{escaped_col_name}\", nullable = false)\n"
             ));
         } else {
-            fields_code.push_str(&format!("    @Column(name = \"{}\")\n", col.name));
+            fields_code.push_str(&format!("    @Column(name = \"{escaped_col_name}\")\n"));
         }
         fields_code.push_str(&format!("    private {jtype} {field_name};\n\n"));
 
@@ -667,7 +779,7 @@ pub fn generate_jpa_entity_and_repo(
         entity_java.push_str(&format!("import {imp};\n"));
     }
     entity_java.push_str(&format!(
-        "\n@Entity\n@Table(name = \"{table_name}\")\npublic class {entity_name} {{\n\n{fields_code}{methods_code}}}\n"
+        "\n@Entity\n@Table(name = \"{escaped_table_name}\")\npublic class {entity_name} {{\n\n{fields_code}{methods_code}}}\n"
     ));
 
     let pk_import = if pk_type == "BigDecimal" {
@@ -762,5 +874,46 @@ mod tests {
         assert_eq!(ast.predicates[0].field_path, vec!["名称"]);
         assert_eq!(ast.predicates[1].combinator, Some("AND"));
         assert_eq!(ast.predicates[1].field_path, vec!["status"]);
+    }
+
+    #[test]
+    fn generate_jpa_entity_escapes_sql_names_and_sanitizes_java_identifiers() {
+        let col = |name: &str, data_type: &str, primary_key: bool| openidea_plugin::DatabaseColumn {
+            name: name.into(),
+            data_type: data_type.into(),
+            nullable: !primary_key,
+            default_value: None,
+            primary_key,
+            comment: None,
+        };
+        let schema = DatabaseTableSchema {
+            comment: None,
+            columns: vec![
+                col("id", "BIGINT", true),
+                col("2fa_enabled", "BOOLEAN", false),
+                col("default", "VARCHAR(64)", false),
+                col("class", "VARCHAR(64)", false),
+                col("foo-bar", "VARCHAR(64)", false),
+                col("foo_bar", "VARCHAR(64)", false),
+                col("weird\"col\\1", "VARCHAR(64)", false),
+            ],
+            indexes: Vec::new(),
+            foreign_keys: Vec::new(),
+        };
+        let (entity_name, entity_java, repo_name, repo_java) =
+            generate_jpa_entity_and_repo("com.example.demo", "2fa_audit\"log\n", &schema);
+        assert_eq!(entity_name, "Entity2faAuditLog");
+        assert_eq!(repo_name, "Entity2faAuditLogRepository");
+        assert!(entity_java.contains("@Table(name = \"2fa_audit\\\"log\\n\")"));
+        assert!(entity_java.contains("@Column(name = \"weird\\\"col\\\\1\")"));
+        assert!(entity_java.contains("private Boolean field2faEnabled;"));
+        assert!(entity_java.contains("public Boolean getField2faEnabled()"));
+        assert!(entity_java.contains("private String defaultValue;"));
+        assert!(entity_java.contains("public String getDefaultValue()"));
+        assert!(entity_java.contains("private String classValue;"));
+        assert!(entity_java.contains("public String getClassValue()"));
+        assert!(entity_java.contains("private String fooBar;"));
+        assert!(entity_java.contains("private String fooBar2;"));
+        assert!(repo_java.contains("JpaRepository<Entity2faAuditLog, Long>"));
     }
 }

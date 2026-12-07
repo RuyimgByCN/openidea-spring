@@ -1,3 +1,10 @@
+## 0.3.0（适配 OpenIDEA v0.1.58 / API 1.21）
+
+- 升级至 OpenIDEA `v0.1.58`（`engines.openidea = "^1.21"`），恢复底部状态栏图标样式、`runConsole.toolbar` 控制台工具栏与 API 1.21 分段设置控件。
+- 将未激活 `@Profile` 编辑器行内装饰升级为 `host::set_actionable_decorations`，悬浮卡片新增一键切换 Profile 按钮。
+- 新增控制台本机 URL 可点击链接（`host::set_console_links`）直达浏览器预览，并支持视图角标实时展示当前 Profile（`host::set_view_badge`）。
+- 完整保留 `0.2.3` JPA 实体/仓储防覆盖保护及 `0.2.1` 10 万级文件工作区性能优化。
+
 ## 0.2.3（适配 OpenIDEA API 1.20）
 
 - 修复 `generate-jpa-entity`（生成 Spring Data JPA 实体与仓储接口）在写入前未校验冲突的问题：先同时检查实体与仓储目标路径，若任一文件已存在则拒绝覆盖并保持原文件完整、在只读预览标签页展示生成代码；若第二步写入失败则明确报错而不误报成功。

@@ -115,8 +115,8 @@ fn validate_cron_field(
         if is_dom && (segment == "L" || segment == "LW" || segment.ends_with('W')) {
             continue;
         }
-        if is_dow && (segment.ends_with('L') || segment.contains('#')) {
-            if let Some((day, nth)) = segment.split_once('#') {
+        if is_dow && (segment.ends_with('L') || segment.contains('#'))
+            && let Some((day, nth)) = segment.split_once('#') {
                 parse_cron_atom(day, min, max, is_month, is_dow)?;
                 let n = nth.parse::<u32>().map_err(|_| format!("invalid nth `{nth}`"))?;
                 if !(1..=5).contains(&n) {
@@ -124,7 +124,6 @@ fn validate_cron_field(
                 }
                 continue;
             }
-        }
         let (base, step) = match segment.split_once('/') {
             Some((b, st)) => {
                 let step = st.parse::<u32>().map_err(|_| format!("invalid step `{st}`"))?;
@@ -272,21 +271,18 @@ pub fn validate_spel(expr: &str) -> SpelValidation {
             '\'' => in_single = true,
             '"' => in_double = true,
             '(' | '[' | '{' => stack.push(c),
-            ')' => {
-                if stack.pop() != Some('(') {
+            ')'
+                if stack.pop() != Some('(') => {
                     return spel_err("Unmatched `)` in SpEL expression");
                 }
-            }
-            ']' => {
-                if stack.pop() != Some('[') {
+            ']'
+                if stack.pop() != Some('[') => {
                     return spel_err("Unmatched `]` in SpEL expression");
                 }
-            }
-            '}' => {
-                if stack.pop() != Some('{') {
+            '}'
+                if stack.pop() != Some('{') => {
                     return spel_err("Unmatched `}` in SpEL expression");
                 }
-            }
             _ => {}
         }
         i += 1;

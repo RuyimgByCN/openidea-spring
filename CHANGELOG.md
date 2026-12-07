@@ -1,3 +1,10 @@
+## 0.3.0 (OpenIDEA v0.1.58 / API 1.21)
+
+- Upgraded to OpenIDEA `v0.1.58` (`engines.openidea = "^1.21"`), restoring icon-only status bar, `runConsole.toolbar` quick actions, and API 1.21 segmented Settings controls.
+- Upgraded inactive `@Profile` editor decorations to `host::set_actionable_decorations` with a one-click **Switch Profile** button in hover cards.
+- Added clickable local Spring URL console links (`host::set_console_links`) opening directly in browser, plus active profile view stripe badge (`host::set_view_badge`).
+- Preserves all `0.2.3` JPA collision-safety fixes and `0.2.1` large-workspace two-tier indexing optimizations.
+
 ## 0.2.3 (OpenIDEA API 1.20)
 
 - Fixed `generate-jpa-entity` (`Generate Spring Data JPA Entity & Repository`) to check both target paths (`entity` and `repository`) before writing, refusing overwrites onto existing user source files and opening a read-only preview tab instead, and explicitly reporting second-file write failures instead of claiming success.

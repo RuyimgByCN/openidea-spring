@@ -28,7 +28,7 @@ use crate::index::{
     build_document_index_edges, detect_language_from_path, is_ignored_build_path,
     resolve_injection, scan_project, should_index_path,
 };
-use crate::model::{EndpointDef, EntityDef, SpringProjectModel};
+use crate::model::{BeanStereotype, EndpointDef, EntityDef, SpringProjectModel};
 use crate::parser_config::{
     properties_to_yaml, render_effective_for_diff, resolve_effective_properties, yaml_to_properties,
 };
@@ -60,10 +60,11 @@ use openidea_plugin::providers::{
 use openidea_plugin::search::{SearchPage, SearchProvider};
 use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
 use openidea_plugin::{
-    ContentDiff, ContentTab, Context, DatabaseTableRef, DecorationColors, Error, Event, EventKind,
-    Invocation, Location, NotificationAction, NotificationLevel, PickItem, Plugin, Position,
-    Project, Range, RunAnything, RunAnythingItem, StatusItem, StatusMenuEntry, StyledDecoration,
-    SubscriptionOptions, host, register_plugin,
+    ActionableDecoration, CardAction, ConsoleLinkRule, ContentDiff, ContentTab, Context,
+    DatabaseTableRef, DecorationColors, Error, Event, EventKind, Invocation, Location,
+    NotificationAction, NotificationLevel, PickItem, Plugin, Position, Project, Range,
+    RunAnything, RunAnythingItem, StatusItem, StatusMenuEntry, SubscriptionOptions, host,
+    register_plugin,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -83,6 +84,41 @@ pub struct SpringPlugin {
     pending_panel_action: Option<Value>,
     last_project_root: Option<String>,
     webview_ready: bool,
+}
+
+fn is_valid_java_package(pkg: &str) -> bool {
+    !pkg.is_empty()
+        && pkg.split('.').all(|seg| {
+            let mut chars = seg.chars();
+            chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+}
+
+fn infer_jpa_base_package(model: Option<&SpringProjectModel>) -> String {
+    let pick_shortest = |iter: Vec<&str>| -> Option<String> {
+        iter.into_iter()
+            .map(str::trim)
+            .filter(|p| is_valid_java_package(p))
+            .min_by_key(|p| (p.split('.').count(), p.to_owned()))
+            .map(str::to_owned)
+    };
+    if let Some(m) = model {
+        let beans = m.all_beans();
+        if let Some(boot_pkg) = pick_shortest(
+            beans
+                .iter()
+                .filter(|b| b.stereotype == BeanStereotype::SpringBootApplication)
+                .map(|b| b.package.as_str())
+                .collect(),
+        ) {
+            return boot_pkg;
+        }
+        if let Some(any_pkg) = pick_shortest(beans.iter().map(|b| b.package.as_str()).collect()) {
+            return any_pkg;
+        }
+    }
+    "com.example.demo".to_owned()
 }
 
 fn effective_locale() -> String {
@@ -110,8 +146,17 @@ impl SpringPlugin {
     fn sync_console_rules(&self) {
         if self.is_console_highlighting_enabled() {
             let _ = host::set_console_rules(&spring_console_rules());
+            let links = vec![
+                ConsoleLinkRule::new(
+                    r#"https?://(localhost|127\.0\.0\.1|\[::1\]):[0-9]{1,5}[^\s"'<>]*"#,
+                    "open-runtime-browser",
+                )
+                .tooltip("Open local Spring Boot URL in browser"),
+            ];
+            let _ = host::set_console_links(&links);
         } else {
             let _ = host::set_console_rules(&[]);
+            let _ = host::set_console_links(&[]);
         }
     }
 
@@ -247,6 +292,11 @@ impl SpringPlugin {
     fn update_status_bar(&self, root: Option<&str>) {
         let zh = is_zh();
         let active = self.active_profile_for_root(root);
+        let badge = active
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(4).collect::<String>());
+        let _ = host::set_view_badge("spring", badge.as_deref());
         let label = active.as_deref().unwrap_or("default");
         let item = StatusItem {
             text: String::new(),
@@ -409,35 +459,62 @@ impl SpringPlugin {
         }
         let prof = self.doc_profile_without_scan(path);
         let Some(model) = self.cache.model_for_doc(path, language, text, prof.as_deref()) else {
-            let _ = host::set_styled_decorations(path, "spring-inactive-profile", &[]);
+            let _ = host::set_actionable_decorations(path, "spring-inactive-profile", &[]);
             return;
         };
         let Some(facts) = model.files.get(path) else {
-            let _ = host::set_styled_decorations(path, "spring-inactive-profile", &[]);
+            let _ = host::set_actionable_decorations(path, "spring-inactive-profile", &[]);
             return;
         };
+        let zh = is_zh();
         let active_label = prof.as_deref().unwrap_or("default");
         let mut items = Vec::new();
         for b in &facts.beans {
             if !b.profiles.is_empty() && !bean_matches_profile(b, prof.as_deref()) {
-                items.push(StyledDecoration {
+                let target_prof = b
+                    .profiles
+                    .iter()
+                    .find(|p| !p.starts_with('!'))
+                    .map(|s| s.as_str())
+                    .unwrap_or("");
+                let action_label = if target_prof.is_empty() {
+                    if zh { "切换 Profile" } else { "Switch Profile" }.to_owned()
+                } else if zh {
+                    format!("激活 Profile: {target_prof}")
+                } else {
+                    format!("Activate `{target_prof}`")
+                };
+                items.push(ActionableDecoration {
                     range: b.name_range,
-                    style: "dimmed".to_owned(),
+                    style: "muted".to_owned(),
                     hover: Some(format!(
                         "@Profile({}) inactive for active profile `{active_label}`",
                         b.profiles.join(", ")
                     )),
                     after: Some(format!(" // inactive ({active_label})")),
-                    markdown_hover: None,
+                    markdown_hover: Some(format!(
+                        "**@Profile({})**\n\nInactive for active profile `{active_label}`.",
+                        b.profiles.join(", ")
+                    )),
                     colors: Some(DecorationColors {
                         foreground: Some("#888888".to_owned()),
                         background: None,
                     }),
+                    actions: vec![CardAction {
+                        icon: None,
+                        label: action_label,
+                        tooltip: Some("Switch active Spring profile".to_owned()),
+                        command: "switch-profile".to_owned(),
+                        argument: if target_prof.is_empty() {
+                            None
+                        } else {
+                            Some(target_prof.to_owned())
+                        },
+                    }],
                 });
             }
         }
-        let _ = items;
-        let _ = host::set_styled_decorations(path, "spring-inactive-profile", &items);
+        let _ = host::set_actionable_decorations(path, "spring-inactive-profile", &items);
     }
 
     fn cmd_generate_jpa_entity(
@@ -473,24 +550,7 @@ impl SpringPlugin {
                 return Err(err);
             }
         };
-        let raw_pkg = self
-            .cache
-            .projects
-            .get(&root)
-            .and_then(|m| m.all_beans().first().map(|b| b.package.clone()))
-            .unwrap_or_default();
-        let trimmed_pkg = raw_pkg.trim();
-        let valid_pkg = !trimmed_pkg.is_empty()
-            && trimmed_pkg.split('.').all(|seg| {
-                let mut chars = seg.chars();
-                chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                    && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-            });
-        let default_pkg = if valid_pkg {
-            trimmed_pkg.to_owned()
-        } else {
-            "com.example.demo".to_owned()
-        };
+        let default_pkg = infer_jpa_base_package(self.cache.projects.get(&root));
 
         let (entity_name, entity_java, repo_name, repo_java) =
             generate_jpa_entity_and_repo(&default_pkg, &table_ref.table, &schema);
@@ -2174,6 +2234,14 @@ impl Plugin for SpringPlugin {
                 Ok(Some(self.runtime_instances.len().to_string()))
             }
             "open-runtime-browser" => {
+                if let Some(link_url) = arg
+                    .and_then(|a| serde_json::from_str::<Value>(a.trim()).ok())
+                    .and_then(|v| v.get("text").and_then(Value::as_str).map(str::trim).map(str::to_owned))
+                    .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                {
+                    host::open_url(&link_url)?;
+                    return Ok(Some(link_url));
+                }
                 if self.runtime_instances.is_empty() {
                     let root = self.ensure_active_scanned(Some(ctx), false, false);
                     self.probe_runtime(root.as_deref());
@@ -3724,5 +3792,95 @@ public interface RemoteClient {
             a.notification.level == NotificationLevel::Warning
                 && a.actions.iter().any(|btn| btn.command == "open-permissions")
         }));
+    }
+
+    #[test]
+    fn generate_jpa_entity_prefers_spring_boot_application_package() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "project.write",
+            "database.schema",
+            "editor.read",
+            "events",
+            "storage",
+        ]);
+        mock.set_project_root(Some("/project"));
+        mock.add_file(
+            "/project/src/main/java/com/example/aaa/controller/AlphaController.java",
+            "package com.example.aaa.controller;\n\nimport org.springframework.web.bind.annotation.RestController;\n\n@RestController\npublic class AlphaController {}\n",
+        );
+        mock.add_file(
+            "/project/src/main/java/com/example/demo/DemoApplication.java",
+            "package com.example.demo;\n\nimport org.springframework.boot.autoconfigure.SpringBootApplication;\n\n@SpringBootApplication\npublic class DemoApplication {}\n",
+        );
+        let tbl = sample_customer_orders_schema(&mock);
+
+        let mut plugin = SpringPlugin::default();
+        plugin.activate(&mock.context("ruyimg.spring")).unwrap();
+        let inv = mock.invocation();
+
+        let res = plugin
+            .run_command("generate-jpa-entity", &inv, Some(&serde_json::to_string(&tbl).unwrap()))
+            .unwrap();
+        assert_eq!(
+            res.as_deref(),
+            Some("src/main/java/com/example/demo/entity/CustomerOrders.java")
+        );
+
+        let proj = host::project_of("/project").unwrap();
+        assert!(
+            proj.exists("src/main/java/com/example/demo/entity/CustomerOrders.java")
+                .unwrap()
+        );
+        assert!(
+            proj.exists("src/main/java/com/example/demo/repository/CustomerOrdersRepository.java")
+                .unwrap()
+        );
+        assert!(
+            !proj
+                .exists("src/main/java/com/example/aaa/controller/entity/CustomerOrders.java")
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn api_0158_actionable_profile_badge_and_console_links_work() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "events",
+            "storage",
+        ]);
+        mock.set_project_root(Some("/project"));
+        mock.on_own_command("open-runtime-browser", |_| Ok(None));
+        mock.on_own_command("switch-profile", |_| Ok(None));
+        let java_src = concat!(
+            "package com.example;\n",
+            "import org.springframework.context.annotation.Profile;\n",
+            "import org.springframework.stereotype.Service;\n",
+            "@Service\n",
+            "@Profile(\"prod\")\n",
+            "public class ProdBillingService {}\n",
+        );
+        let file = "/project/src/main/java/com/example/ProdBillingService.java";
+        mock.add_file(file, java_src);
+        mock.open_editor(file, "java", java_src, &[]);
+
+        let mut plugin = SpringPlugin::default();
+        plugin.activate(&mock.context("ruyimg.spring")).unwrap();
+        assert!(!mock.console_links().is_empty());
+
+        plugin.sync_profile_decorations(file, "java", java_src);
+        let act = mock.actionable_decorations();
+        let decs = act
+            .get(&("spring-inactive-profile".into(), file.into()))
+            .expect("actionable profile decoration missing");
+        assert_eq!(decs[0].actions[0].command, "switch-profile");
+        assert_eq!(decs[0].actions[0].argument.as_deref(), Some("prod"));
+
+        plugin
+            .run_command("switch-profile", &mock.invocation(), Some("prod"))
+            .unwrap();
+        assert_eq!(mock.view_badges().get("spring").map(String::as_str), Some("prod"));
     }
 }

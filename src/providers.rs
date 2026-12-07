@@ -121,13 +121,12 @@ pub fn completion(
     let before = &doc.text[ls..cursor_byte.min(doc.text.len())];
 
     // Inside `@Value("${...")`
-    if before.contains("@Value") && before.contains("${") {
-        if let Some(pos) = before.rfind("${") {
+    if before.contains("@Value") && before.contains("${")
+        && let Some(pos) = before.rfind("${") {
             let prefix = &before[pos + 2..];
             let meta_idx = model.metadata_index();
             return complete_config_keys(model, &meta_idx, prefix, active_profile);
         }
-    }
 
     // Inside `@Qualifier("...")`
     if before.contains("@Qualifier(") {
@@ -167,8 +166,8 @@ pub fn completion(
     }
 
     // Inside `@PathVariable("...")` -> suggest `{var}` from route
-    if before.contains("@PathVariable(") {
-        if let Some(facts) = model.files.get(&doc.path) {
+    if before.contains("@PathVariable(")
+        && let Some(facts) = model.files.get(&doc.path) {
             let mut vars = BTreeSet::new();
             for ep in &facts.endpoints {
                 for seg in ep.full_path.split('/') {
@@ -186,7 +185,6 @@ pub fn completion(
                 })
                 .collect();
         }
-    }
 
     // Inside Repository interface -> derived query methods & `@Query` `:param`
     if let Some(facts) = model.files.get(&doc.path) {
@@ -215,13 +213,12 @@ pub fn completion(
                     }
                 }
                 let trimmed = before.trim();
-                if trimmed.is_empty()
+                if (trimmed.is_empty()
                     || trimmed.starts_with("find")
                     || trimmed.starts_with("count")
                     || trimmed.starts_with("exists")
-                    || trimmed.starts_with("delete")
-                {
-                    if let Some(entity) = model
+                    || trimmed.starts_with("delete"))
+                    && let Some(entity) = model
                         .all_entities()
                         .into_iter()
                         .find(|e| e.name == repo.entity_type)
@@ -249,7 +246,6 @@ pub fn completion(
                             })
                             .collect();
                     }
-                }
             }
         }
     }

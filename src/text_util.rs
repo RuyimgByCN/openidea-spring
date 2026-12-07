@@ -320,9 +320,9 @@ pub fn quoted_string_at(text: &str, idx: &LineIndex, pos: Position) -> Option<(S
 /// `server.servlet.contextPath` / `SERVER_SERVLET_CONTEXT_PATH` -> `server.servlet.contextpath`.
 pub fn normalize_relaxed_key(key: &str) -> String {
     let mut out = String::with_capacity(key.len());
-    let mut chars = key.trim().chars().peekable();
+    let chars = key.trim().chars().peekable();
     let mut in_bracket = false;
-    while let Some(c) = chars.next() {
+    for c in chars {
         match c {
             '[' => {
                 in_bracket = true;
