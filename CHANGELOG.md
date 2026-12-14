@@ -1,3 +1,10 @@
+## 0.4.0 (OpenIDEA v0.1.60 / API 1.23)
+
+- Upgraded to OpenIDEA `v0.1.60` (`engines.openidea = "^1.23"`) with version-gated Java feature deduplication (`HostFeatureGates`) so Java property navigation and bean markers automatically yield on `>= 1.23` while remaining active on older hosts.
+- Added `spring-tab` Editor WebTab (`open-in-tab`) alongside the sidebar panel.
+- Added optional `code.semantics` hover enrichment for external JAR/Spring types and `run.output` auto-discovery of active ports, profiles, and Actuator URLs.
+- Upgraded quick pickers to `host::pick_at` near the caret with `host::pick` fallback, subscribed to `build-synced` (skipping failed syncs) / `java-classes-redefined`, and aligned WebView styles with `#9865` control theme tokens.
+
 ## 0.3.0 (OpenIDEA v0.1.58 / API 1.21)
 
 - Upgraded to OpenIDEA `v0.1.58` (`engines.openidea = "^1.21"`), restoring icon-only status bar, `runConsole.toolbar` quick actions, and API 1.21 segmented Settings controls.

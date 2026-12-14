@@ -1,20 +1,21 @@
 id = "ruyimg.spring"
 name = "Spring & Spring Boot"
-version = "0.3.0"
+version = "0.4.0"
 description = "IntelliJ IDEA-aligned Spring & Spring Boot developer suite for OpenIDEA (zero duplication of built-in IDE Spring features): Bean DI index & interactive Dependency Graph, Core/Web/Data/Config/SpEL/Cron inspections & quick fixes, Constructor Injection refactoring, Spring Boot Config completion/hover/profile diff/YAML↔Properties converter, WebFlux & @HttpExchange endpoints, Spring Data JPA derived query engine & @Query SQL injection, 6-field Cron explainer, Services tool window, Actuator monitor, optional pure-Java Runtime Probe Agent, Console log highlighting, Datasource sync, and Spring templates."
 description-file = "DESCRIPTION.md"
 authors = ["ruyimg"]
 homepage = "https://github.com/RuyimgByCN/openidea-spring"
 license = "Apache-2.0"
-change-notes = "0.3.0 — Built for OpenIDEA v0.1.58 (API 1.21): restores statusBar icon-only badge & view stripe badge, segmented Settings controls, runConsole.toolbar quick actions, actionable @Profile hover-card Switch Profile button (`set_actionable_decorations`), and clickable localhost console links (`set_console_links`), alongside all 0.2.3 JPA overwrite-safety and 0.2.1 100k-file indexing fixes."
+change-notes = "0.4.0 — OpenIDEA v0.1.60 (API 1.23): adds host API version-gated Java dedup (`HostFeatureGates`), `spring-tab` WebTab (`open-in-tab`), `code.semantics` & `run.output` auto-discovery, `pick_at` with `host::pick` fallback, `build-synced` / `java-classes-redefined` refresh, and `#9865` control theme tokens."
 change-notes-file = "CHANGELOG.md"
 categories = ["frameworks", "tools"]
 icon = "icons/spring.svg"
 icon-dark = "icons/spring_dark.svg"
-engines.openidea = "^1.21"
+engines.openidea = "^1.23"
 wasm = "dist/plugin.wasm"
 activation = [
   "on-view:spring",
+  "on-view:spring-tab",
   "on-view:spring-services",
   "on-command:*",
   "on-language:java",
@@ -23,6 +24,8 @@ activation = [
   "on-language:properties",
   "on-event:caret-moved",
   "on-event:settings-changed",
+  "on-event:build-synced",
+  "on-event:java-classes-redefined",
   "on-event:project-closed",
   "on-startup-finished",
 ]
@@ -45,6 +48,8 @@ optional = [
   "net.http:setting:actuatorUrls",
   "database.sources",
   "database.schema",
+  "code.semantics",
+  "run.output",
 ]
 
 [capabilities.reasons]
@@ -62,6 +67,8 @@ optional = [
 "net.http:setting:actuatorUrls" = "Poll Spring Boot Actuator URLs configured in the actuatorUrls setting"
 "database.sources" = "Sync detected spring.datasource settings to OpenIDEA's Database tool window"
 "database.schema" = "Read table columns, primary keys, and foreign keys to generate JPA entities and repositories"
+"code.semantics" = "Query language server hover signatures to enrich Spring bean and external JAR type hints"
+"run.output" = "Inspect Spring Boot Run/Debug console output to auto-discover active ports, profiles, and Actuator base paths"
 
 # Optional high-risk `java.agent` capability is derived automatically from this declaration.
 [[contributes.javaAgents]]
@@ -90,6 +97,15 @@ id = "spring-services"
 title = "Spring Boot"
 icon = "icons/spring_boot.svg"
 location = "services"
+
+[[contributes.webTabs]]
+id = "spring-tab"
+title = "Spring"
+icon = "icons/spring.svg"
+iconDark = "icons/spring_dark.svg"
+web = "web/index.html"
+keepAlive = true
+restorable = true
 
 [[contributes.searchCategories]]
 id = "spring-beans"
@@ -208,6 +224,11 @@ iconDark = "icons/marker_data_dark.svg"
 [[contributes.commands]]
 id = "open"
 title = "Spring: Open Panel"
+category = "Spring"
+
+[[contributes.commands]]
+id = "open-in-tab"
+title = "Spring: Open in Editor Tab"
 category = "Spring"
 
 [[contributes.commands]]
@@ -332,6 +353,10 @@ category = "Spring"
 [[contributes.menus]]
 menu = "tools"
 command = "open"
+
+[[contributes.menus]]
+menu = "tools"
+command = "open-in-tab"
 
 [[contributes.menus]]
 menu = "tools"

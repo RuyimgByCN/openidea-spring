@@ -696,3 +696,69 @@ impl SpringProjectModel {
         }
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostApiVersion {
+    pub major: u32,
+    pub minor: u32,
+}
+
+impl HostApiVersion {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim().trim_start_matches('v');
+        let mut parts = trimmed.split('.');
+        let major = parts.next()?.parse::<u32>().ok()?;
+        let minor = parts
+            .next()
+            .and_then(|s| s.split(['-', '+']).next())
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        Some(Self { major, minor })
+    }
+
+    pub fn at_least(self, major: u32, minor: u32) -> bool {
+        (self.major, self.minor) >= (major, minor)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostFeatureGates {
+    pub host_api: Option<HostApiVersion>,
+    pub emit_java_event_markers: bool,
+    pub emit_java_property_nav: bool,
+    pub emit_java_bean_markers: bool,
+}
+
+impl Default for HostFeatureGates {
+    fn default() -> Self {
+        Self {
+            host_api: None,
+            emit_java_event_markers: true,
+            emit_java_property_nav: true,
+            emit_java_bean_markers: false,
+        }
+    }
+}
+
+impl HostFeatureGates {
+    pub fn resolve(
+        host_api: Option<HostApiVersion>,
+        overlap_mode: &str,
+        show_java_beans: bool,
+    ) -> Self {
+        let legacy_host = !host_api.is_some_and(|v| v.at_least(1, 23));
+        let (emit_java_event_markers, emit_java_property_nav) = match overlap_mode.trim() {
+            "alwaysEnable" => (true, true),
+            "alwaysDisable" => (false, false),
+            _ => (legacy_host, legacy_host),
+        };
+        Self {
+            host_api,
+            emit_java_event_markers,
+            emit_java_property_nav,
+            emit_java_bean_markers: show_java_beans,
+        }
+    }
+}

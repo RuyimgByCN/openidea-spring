@@ -11,11 +11,26 @@ export interface OpenIdeaTheme {
   vars: Record<string, string>;
 }
 
+export interface OpenIdeaTabInfo {
+  tabId: string;
+  key: string;
+  title: string;
+  params: string | null;
+  visible: boolean;
+}
+
+export interface OpenIdeaTabApi {
+  get: () => Promise<OpenIdeaTabInfo | null>;
+  onChange: (fn: (tab: OpenIdeaTabInfo) => void) => () => void;
+  close: () => Promise<void>;
+}
+
 export interface OpenIdeaApi {
   postMessage: (text: string) => void;
   onMessage: (fn: (text: string) => void) => void;
   theme?: OpenIdeaTheme | null;
   onThemeChange?: (fn: (theme: OpenIdeaTheme) => void) => void;
+  tab?: OpenIdeaTabApi | null;
 }
 
 declare global {

@@ -25,10 +25,12 @@ use crate::endpoints::{
 use crate::hover_inlay::InlayPrefs;
 use crate::index::{
     BeanLookupIndex, ProjectCache, bean_matches_profile, bootstrap_config_files,
-    build_document_index_edges, detect_language_from_path, is_ignored_build_path,
+    build_document_index_edges, detect_language_from_path, detect_starters, is_ignored_build_path,
     resolve_injection, scan_project, should_index_path,
 };
-use crate::model::{BeanStereotype, EndpointDef, EntityDef, SpringProjectModel};
+use crate::model::{
+    BeanStereotype, EndpointDef, EntityDef, HostApiVersion, HostFeatureGates, SpringProjectModel,
+};
 use crate::parser_config::{
     properties_to_yaml, render_effective_for_diff, resolve_effective_properties, yaml_to_properties,
 };
@@ -55,10 +57,11 @@ use openidea_plugin::language_features::{
     Document as LangDoc, DocumentLink, GutterAction, Injection, Injections, LanguageFeatures,
 };
 use openidea_plugin::providers::{
-    CodeAction, CompletionItem, CompletionList, Document as ProviderDoc, LineMarker, Providers,
+    CodeAction, CompletionItem, CompletionList, CompletionResolveProvider, Document as ProviderDoc,
+    LineMarker, Providers, ResolvableCompletionItem, ResolvableCompletionList,
 };
 use openidea_plugin::search::{SearchPage, SearchProvider};
-use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
+use openidea_plugin::views::{TabBadge, TabPlacement, View, ViewEvent, Viewport, Views, WebTab};
 use openidea_plugin::{
     ActionableDecoration, CardAction, ConsoleLinkRule, ContentDiff, ContentTab, Context,
     DatabaseTableRef, DecorationColors, Error, Event, EventKind, Invocation, Location,
@@ -80,10 +83,15 @@ pub struct SpringPlugin {
     active_profiles: BTreeMap<String, String>,
     runtime_instances: Vec<RuntimeAppInstance>,
     custom_actuator_urls: Vec<String>,
+    discovered_run_urls: Vec<String>,
+    discovered_run_profiles: Vec<String>,
     console_highlight_override: Option<bool>,
     pending_panel_action: Option<Value>,
     last_project_root: Option<String>,
     webview_ready: bool,
+    host_api: Option<HostApiVersion>,
+    last_hotswap: Option<Value>,
+    open_web_tabs: BTreeSet<String>,
 }
 
 fn is_valid_java_package(pkg: &str) -> bool {
@@ -401,10 +409,86 @@ impl SpringPlugin {
         let _ = host::set_status_item_menu(STATUS_BAR_ID, &item, &entries);
     }
 
+    fn feature_gates(&self) -> HostFeatureGates {
+        let overlap_mode = host::setting_string("builtinOverlapMode").unwrap_or_else(|| "auto".into());
+        let show_beans = host::setting_bool("showJavaBeanGutterMarkers").unwrap_or(false);
+        HostFeatureGates::resolve(self.host_api, &overlap_mode, show_beans)
+    }
+
+    fn pick_near_caret(
+        &self,
+        ctx: &Invocation<'_>,
+        title: &str,
+        items: &[PickItem],
+    ) -> Result<Option<String>, Error> {
+        if let Some(ed) = ctx.editor()
+            && let Some(line) = ed
+                .selections()
+                .ok()
+                .and_then(|s| s.into_iter().next())
+                .map(|r| r.start.line)
+        {
+            return match host::pick_at(title, &ed.path(), line, items) {
+                Ok(picked) => Ok(picked),
+                Err(_) => host::pick(title, items),
+            };
+        }
+        host::pick(title, items)
+    }
+
+    fn ingest_run_output_chunk(&mut self, raw: &str) -> bool {
+        let text = serde_json::from_str::<Value>(raw)
+            .ok()
+            .and_then(|v| {
+                v.get("text")
+                    .or_else(|| v.get("chunk"))
+                    .or_else(|| v.get("line"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| raw.to_owned());
+
+        let mut changed = false;
+        for line in text.lines() {
+            // Detect Tomcat / Netty / Undertow started port & optional context path
+            let lower = line.to_ascii_lowercase();
+            if (lower.contains("tomcat started on port")
+                || lower.contains("netty started on port")
+                || lower.contains("undertow started on port"))
+                && let Some(port) = extract_port_from_boot_log(line)
+            {
+                let ctx_path = extract_context_path_from_boot_log(line);
+                let url = format!("http://localhost:{port}{ctx_path}/actuator");
+                if self.discovered_run_urls.len() < 16 && !self.discovered_run_urls.contains(&url) {
+                    self.discovered_run_urls.push(url);
+                    changed = true;
+                }
+            }
+            if let Some(idx) = lower.find("profile is active:")
+                .or_else(|| lower.find("profiles are active:"))
+            {
+                let after = &line[idx..];
+                if let Some((_, rest)) = after.split_once(':') {
+                    for part in rest.split(',') {
+                        let clean = part.trim().trim_matches('"').trim_matches('\'').trim();
+                        if !clean.is_empty()
+                            && self.discovered_run_profiles.len() < 16
+                            && !self.discovered_run_profiles.iter().any(|p| p == clean)
+                        {
+                            self.discovered_run_profiles.push(clean.to_owned());
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        changed
+    }
+
     fn all_actuator_urls(&self) -> Vec<String> {
         let mut urls = parse_actuator_urls(host::setting_string("actuatorUrls").as_deref());
-        for custom in &self.custom_actuator_urls {
-            let trimmed = custom.trim().trim_end_matches('/').to_owned();
+        for url in self.custom_actuator_urls.iter().chain(&self.discovered_run_urls) {
+            let trimmed = url.trim().trim_end_matches('/').to_owned();
             if !trimmed.is_empty() && !urls.contains(&trimmed) {
                 urls.push(trimmed);
             }
@@ -658,7 +742,52 @@ impl SpringPlugin {
             "op": "snapshot",
             "snapshot": snapshot,
         });
-        let _ = host::post_view_message("spring", &msg.to_string());
+        let raw = msg.to_string();
+        let _ = host::post_view_message("spring", &raw);
+        for key in &self.open_web_tabs {
+            let _ = host::post_tab_message("spring-tab", key, &raw);
+        }
+    }
+
+    fn open_editor_tab(&mut self, tab: &str, extra: Value, ctx: Option<&Invocation<'_>>) {
+        let _ = self.ensure_active_scanned(ctx, false, false);
+        let norm_tab = match tab.trim() {
+            "endpoints" | "config" | "data" | "runtime" | "beans" => tab.trim(),
+            _ => "beans",
+        };
+        let key = format!("spring:{norm_tab}");
+        let tab_label = match norm_tab {
+            "endpoints" => "Spring Endpoints",
+            "config" => "Spring Config",
+            "data" => "Spring Data & SpEL",
+            "runtime" => "Spring Runtime",
+            _ => "Spring Beans Graph",
+        };
+        self.open_web_tabs.insert(key.clone());
+        let mut wt = WebTab::new("spring-tab", &key, tab_label);
+        wt.placement = TabPlacement::BesideRight;
+        wt.params = Some(json!({ "tab": norm_tab, "extra": extra }).to_string());
+        if !self.runtime_instances.is_empty() {
+            wt.badge = Some(TabBadge::Success);
+            wt.badge_tooltip = Some(format!(
+                "{} live instance(s)",
+                self.runtime_instances.len()
+            ));
+        }
+        let _ = host::open_web_tab(&wt);
+        let cur = self.current_root();
+        let snapshot = self.build_snapshot_json(cur.as_deref());
+        let _ = host::post_tab_message(
+            "spring-tab",
+            &key,
+            &json!({
+                "op": "open-tab",
+                "tab": norm_tab,
+                "extra": extra,
+                "snapshot": snapshot,
+            })
+            .to_string(),
+        );
     }
 
     fn open_webview_tab(&mut self, tab: &str, extra: Value, ctx: Option<&Invocation<'_>>) {
@@ -697,6 +826,11 @@ impl SpringPlugin {
             self.active_profile_for_root(Some(&target_root))
         };
 
+        let gates = self.feature_gates();
+        let host_api_str = self
+            .host_api
+            .map(|v| format!("{}.{}", v.major, v.minor));
+
         if let Some(model) = self.cache.projects.get_mut(&target_root) {
             model.ensure_bean_graph(active_profile.as_deref());
         }
@@ -708,6 +842,10 @@ impl SpringPlugin {
                 "discoveredProfiles": ["default"],
                 "locale": locale,
                 "consoleHighlighting": self.is_console_highlighting_enabled(),
+                "hostApiVersion": host_api_str,
+                "featureGates": gates,
+                "lastHotSwap": self.last_hotswap,
+                "discoveredRunProfiles": self.discovered_run_profiles,
                 "starters": { "badges": [] },
                 "beans": [],
                 "beanEdges": [],
@@ -966,6 +1104,10 @@ impl SpringPlugin {
             "discoveredProfiles": discovered_profiles,
             "locale": locale,
             "consoleHighlighting": self.is_console_highlighting_enabled(),
+            "hostApiVersion": host_api_str,
+            "featureGates": gates,
+            "lastHotSwap": self.last_hotswap,
+            "discoveredRunProfiles": self.discovered_run_profiles,
             "starters": starters_val,
             "beans": beans_json,
             "beanEdges": model.bean_edges,
@@ -1141,7 +1283,8 @@ impl SpringPlugin {
                     "Enter custom profile name..."
                 },
             ));
-            match host::pick(
+            match self.pick_near_caret(
+                ctx,
                 if zh {
                     "切换激活的 Spring Profile"
                 } else {
@@ -1204,7 +1347,8 @@ impl SpringPlugin {
             (a.trim().to_owned(), b.trim().to_owned())
         } else {
             let items: Vec<PickItem> = profiles.iter().map(|p| PickItem::new(p, p)).collect();
-            let Some(l) = host::pick(
+            let Some(l) = self.pick_near_caret(
+                ctx,
                 if zh {
                     "选择左侧基准 Profile"
                 } else {
@@ -1215,7 +1359,8 @@ impl SpringPlugin {
             else {
                 return Ok(None);
             };
-            let Some(r) = host::pick(
+            let Some(r) = self.pick_near_caret(
+                ctx,
                 if zh {
                     "选择右侧对比 Profile"
                 } else {
@@ -1481,7 +1626,8 @@ impl SpringPlugin {
             .enumerate()
             .map(|(i, (title, desc, _))| PickItem::new(&i.to_string(), title).description(desc))
             .collect();
-        if let Some(chosen) = host::pick(
+        if let Some(chosen) = self.pick_near_caret(
+            ctx,
             if zh {
                 "跳转到 Spring Bean / 注入点"
             } else {
@@ -1639,7 +1785,36 @@ impl SpringPlugin {
         params: &Value,
         ctx: &Invocation<'_>,
     ) {
-        let result: Result<Value, String> = (|| match method {
+        self.handle_webview_rpc_to(id, method, params, ctx, None);
+    }
+
+    fn handle_webview_rpc_to(
+        &mut self,
+        id: Value,
+        method: &str,
+        params: &Value,
+        ctx: &Invocation<'_>,
+        tab_key: Option<&str>,
+    ) {
+        let result = self.eval_webview_rpc(method, params, ctx);
+        let reply = match result {
+            Ok(data) => json!({ "op": "rpc-result", "id": id, "ok": true, "data": data }),
+            Err(err) => json!({ "op": "rpc-result", "id": id, "ok": false, "error": err }),
+        };
+        if let Some(key) = tab_key {
+            let _ = host::post_tab_message("spring-tab", key, &reply.to_string());
+        } else {
+            let _ = host::post_view_message("spring", &reply.to_string());
+        }
+    }
+
+    fn eval_webview_rpc(
+        &mut self,
+        method: &str,
+        params: &Value,
+        ctx: &Invocation<'_>,
+    ) -> Result<Value, String> {
+        match method {
             "project.snapshot" => {
                 let root = self.ensure_active_scanned(Some(ctx), false, false);
                 Ok(self.build_snapshot_json(root.as_deref()))
@@ -1656,8 +1831,7 @@ impl SpringPlugin {
                     .get("profile")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
-                let snapshot = self.set_profile(root.clone(), prof);
-                Ok(snapshot)
+                Ok(self.set_profile(root, prof))
             }
             "profile.diff" => {
                 let l = params
@@ -1827,19 +2001,20 @@ impl SpringPlugin {
                 self.update_status_bar(self.current_root().as_deref());
                 Ok(json!({ "enabled": next }))
             }
+            "view.openInTab" => {
+                let tab = params.get("tab").and_then(Value::as_str).unwrap_or("beans");
+                let extra = params.get("extra").cloned().unwrap_or_else(|| json!({}));
+                self.open_editor_tab(tab, extra, Some(ctx));
+                Ok(json!({ "ok": true, "tab": tab }))
+            }
             other => Err(format!("Unknown RPC method: {other}")),
-        })();
-
-        let reply = match result {
-            Ok(data) => json!({ "op": "rpc-result", "id": id, "ok": true, "data": data }),
-            Err(err) => json!({ "op": "rpc-result", "id": id, "ok": false, "error": err }),
-        };
-        let _ = host::post_view_message("spring", &reply.to_string());
+        }
     }
 }
 
 impl Plugin for SpringPlugin {
     fn activate(&mut self, ctx: &Context) -> Result<(), Error> {
+        self.host_api = HostApiVersion::parse(&ctx.api_version);
         if ctx.has("storage") {
             self.restore_storage();
         }
@@ -1865,6 +2040,11 @@ impl Plugin for SpringPlugin {
             let _ = host::subscribe(EventKind::EditorFocused);
             let _ = host::subscribe(EventKind::CaretMoved);
             let _ = host::subscribe(EventKind::ProjectClosed);
+            let _ = host::subscribe(EventKind::BuildSynced);
+            let _ = host::subscribe(EventKind::JavaClassesRedefined);
+            if ctx.has("run.output") {
+                let _ = host::subscribe(EventKind::RunOutput);
+            }
         }
         self.sync_console_rules();
         if ctx.has("project.read")
@@ -2022,9 +2202,51 @@ impl Plugin for SpringPlugin {
                     }
                     self.runtime_instances
                         .retain(|i| i.project_root.as_deref() != Some(closed_root.as_str()));
+                    if self.cache.projects.is_empty() {
+                        self.discovered_run_urls.clear();
+                        self.discovered_run_profiles.clear();
+                    }
                 }
                 Event::Other { kind, .. } if kind == "settings-changed" => {
                     settings_dirty = true;
+                }
+                Event::Other { kind, data } if kind == "build-synced" => {
+                    let sync_failed = serde_json::from_str::<Value>(data)
+                        .ok()
+                        .and_then(|v| v.get("ok").and_then(Value::as_bool))
+                        == Some(false);
+                    if !sync_failed
+                        && let Some(project) = self.resolve_project(Some(ctx))
+                        && let Ok(root) = project.root()
+                    {
+                        let starters = detect_starters(&project);
+                        let generation = project.generation().ok();
+                        let model = self.cache.get_or_init(&root);
+                        model.starters = starters;
+                        model.last_generation = generation;
+                        model.metadata_rev = model.metadata_rev.wrapping_add(1);
+                        model_dirty = true;
+                    }
+                }
+                Event::Other { kind, data } if kind == "java-classes-redefined" => {
+                    if let Ok(v) = serde_json::from_str::<Value>(data) {
+                        self.last_hotswap = Some(v);
+                        if let Some(root) = self.current_root()
+                            && let Some(model) = self.cache.projects.get_mut(&root)
+                        {
+                            model.graph_dirty = true;
+                        }
+                        if self.webview_ready || !self.open_web_tabs.is_empty() {
+                            let root = self.current_root();
+                            self.probe_runtime(root.as_deref());
+                        }
+                        model_dirty = true;
+                    }
+                }
+                Event::Other { kind, data } if kind == "run-output" => {
+                    if self.ingest_run_output_chunk(data) {
+                        model_dirty = true;
+                    }
                 }
                 _ => {}
             }
@@ -2034,7 +2256,7 @@ impl Plugin for SpringPlugin {
             self.sync_console_rules();
             let root = self.current_root();
             self.update_status_bar(root.as_deref());
-            if self.webview_ready {
+            if self.webview_ready || !self.open_web_tabs.is_empty() {
                 self.push_snapshot_to_webview(root.as_deref());
             }
         } else if model_dirty {
@@ -2045,7 +2267,7 @@ impl Plugin for SpringPlugin {
                 .as_deref()
                 .and_then(|r| self.cache.projects.get(r))
                 .is_some_and(|m| m.scanned);
-            if self.webview_ready && is_scanned {
+            if (self.webview_ready || !self.open_web_tabs.is_empty()) && is_scanned {
                 self.push_snapshot_to_webview(root.as_deref());
             }
         }
@@ -2061,6 +2283,11 @@ impl Plugin for SpringPlugin {
         match id {
             "open" => {
                 self.open_webview_tab("beans", json!({}), Some(ctx));
+                Ok(None)
+            }
+            "open-in-tab" => {
+                let tab = arg.unwrap_or("beans");
+                self.open_editor_tab(tab, json!({}), Some(ctx));
                 Ok(None)
             }
             "open-beans" => {
@@ -2330,7 +2557,7 @@ impl Views for SpringPlugin {
         ctx: &Invocation,
     ) -> Result<View, Error> {
         match view {
-            "spring" => Ok(View::message("Spring & Spring Boot")),
+            "spring" | "spring-tab" => Ok(View::message("Spring & Spring Boot")),
             "spring-services" => {
                 let root = self.ensure_active_scanned(Some(ctx), false, false);
                 let model = root.as_deref().and_then(|r| self.cache.projects.get(r));
@@ -2381,6 +2608,48 @@ impl Views for SpringPlugin {
                 }
                 _ => Ok(()),
             },
+            "spring-tab" => {
+                if let Some(tm) = event.tab_message() {
+                    self.open_web_tabs.insert(tm.key.clone());
+                    if let Ok(msg) = serde_json::from_str::<Value>(&tm.text) {
+                        match msg.get("op").and_then(Value::as_str) {
+                            Some("ready") => {
+                                let root = self.ensure_active_scanned(Some(ctx), false, false);
+                                let locale = effective_locale();
+                                let snapshot = self.build_snapshot_json(root.as_deref());
+                                let init = json!({
+                                    "op": "init",
+                                    "locale": locale,
+                                    "pending": null,
+                                    "snapshot": snapshot,
+                                });
+                                let _ = host::post_tab_message("spring-tab", &tm.key, &init.to_string());
+                            }
+                            Some("rpc") => {
+                                let id = msg.get("id").cloned().unwrap_or(json!(0));
+                                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                                let params = msg.get("params").cloned().unwrap_or(json!({}));
+                                self.handle_webview_rpc_to(id, method, &params, ctx, Some(&tm.key));
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if let Some(vis) = event.tab_visibility() {
+                    if vis.visible {
+                        self.open_web_tabs.insert(vis.key.clone());
+                        let root = self.current_root();
+                        let snapshot = self.build_snapshot_json(root.as_deref());
+                        let _ = host::post_tab_message(
+                            "spring-tab",
+                            &vis.key,
+                            &json!({ "op": "snapshot", "snapshot": snapshot }).to_string(),
+                        );
+                    }
+                } else if let Some(closed_key) = event.tab_closed() {
+                    self.open_web_tabs.remove(&closed_key);
+                }
+                Ok(())
+            }
             "spring" => {
                 if let ViewEvent::Message(raw) = event
                     && let Ok(msg) = serde_json::from_str::<Value>(&raw)
@@ -2430,7 +2699,8 @@ impl Details for SpringPlugin {
 impl DocumentIndexer for SpringPlugin {
     fn index(&mut self, doc: &IndexDoc) -> Edges {
         let root = self.project_root_for_path(&doc.path);
-        build_document_index_edges(doc, &root, &mut self.cache)
+        let gates = self.feature_gates();
+        build_document_index_edges(doc, &root, &mut self.cache, gates)
     }
 }
 
@@ -2486,7 +2756,8 @@ impl Providers for SpringPlugin {
             return Vec::new();
         }
         let prof = self.doc_profile(&doc.path, &doc.language, &doc.text);
-        providers::definition(&mut self.cache, doc, at, prof.as_deref())
+        let gates = self.feature_gates();
+        providers::definition(&mut self.cache, doc, at, prof.as_deref(), gates)
     }
 
     fn line_markers(&mut self, doc: &ProviderDoc) -> Vec<LineMarker> {
@@ -2495,6 +2766,41 @@ impl Providers for SpringPlugin {
         }
         let prof = self.doc_profile(&doc.path, &doc.language, &doc.text);
         providers::line_markers(&mut self.cache, doc, prof.as_deref())
+    }
+}
+
+impl CompletionResolveProvider for SpringPlugin {
+    fn completion(
+        &mut self,
+        doc: &ProviderDoc,
+        at: Position,
+        trigger: Option<&str>,
+    ) -> ResolvableCompletionList {
+        if !should_index_path(&doc.path) {
+            return ResolvableCompletionList {
+                items: Vec::new(),
+                incomplete: false,
+            };
+        }
+        let prof = self.doc_profile(&doc.path, &doc.language, &doc.text);
+        providers::resolvable_completion_list(&mut self.cache, doc, at, trigger, prof.as_deref())
+    }
+
+    fn resolve(
+        &mut self,
+        doc: &ProviderDoc,
+        item: ResolvableCompletionItem,
+    ) -> Result<CompletionItem, Error> {
+        if !should_index_path(&doc.path) {
+            return Ok(item.item);
+        }
+        let prof = self.doc_profile(&doc.path, &doc.language, &doc.text);
+        Ok(providers::resolve_completion_item(
+            &mut self.cache,
+            doc,
+            item,
+            prof.as_deref(),
+        ))
     }
 }
 
@@ -2607,7 +2913,8 @@ impl LanguageFeatures for SpringPlugin {
             return Vec::new();
         }
         let prof = self.doc_profile_without_scan(&doc.path);
-        language_features::gutter_actions(&mut self.cache, doc, prof.as_deref())
+        let gates = self.feature_gates();
+        language_features::gutter_actions(&mut self.cache, doc, prof.as_deref(), gates)
     }
 }
 
@@ -2732,6 +3039,37 @@ impl RunAnything for SpringPlugin {
     }
 }
 
+fn extract_port_from_boot_log(line: &str) -> Option<u16> {
+    let lower = line.to_ascii_lowercase();
+    let idx = lower.find("started on port")?;
+    let rest = &line[idx + "started on port".len()..];
+    let digits: String = rest
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse::<u16>().ok().filter(|&p| p > 0)
+}
+
+fn extract_context_path_from_boot_log(line: &str) -> String {
+    let lower = line.to_ascii_lowercase();
+    let Some(idx) = lower.find("with context path '") else {
+        return String::new();
+    };
+    let rest = &line[idx + "with context path '".len()..];
+    let Some(end) = rest.find('\'') else {
+        return String::new();
+    };
+    let raw = rest[..end].trim();
+    if raw.is_empty() || raw == "/" {
+        String::new()
+    } else if raw.starts_with('/') {
+        raw.trim_end_matches('/').to_owned()
+    } else {
+        format!("/{}", raw.trim_end_matches('/'))
+    }
+}
+
 #[allow(dead_code)]
 fn _keep_unused_imports(_: BTreeSet<String>) {}
 
@@ -2752,7 +3090,8 @@ register_plugin!(
     injections,
     file_actions,
     run_anything,
-    completion_list
+    completion_list,
+    completion_resolve
 );
 
 #[cfg(test)]
@@ -3506,7 +3845,7 @@ public interface RemoteClient {
             assert!(plugin.hover(&hdoc, pos).is_none());
             assert!(plugin.inlay_hints(&idoc, range).is_empty());
             assert!(plugin.diagnostics(&ddoc).is_empty());
-            assert!(plugin.completion(&pdoc, pos, None).is_empty());
+            assert!(Providers::completion(&mut plugin, &pdoc, pos, None).is_empty());
             let cl = plugin.completion_list(&pdoc, pos, None);
             assert!(cl.items.is_empty());
             assert!(!cl.incomplete);
@@ -3882,5 +4221,173 @@ public interface RemoteClient {
             .run_command("switch-profile", &mock.invocation(), Some("prod"))
             .unwrap();
         assert_eq!(mock.view_badges().get("spring").map(String::as_str), Some("prod"));
+    }
+
+    #[test]
+    fn host_api_version_gates_duplicate_java_event_and_property_features() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "events",
+            "storage",
+            "run.output",
+        ]);
+        mock.set_project_root(Some("/project"));
+
+        let pub_java = "/project/src/main/java/com/example/PublisherSvc.java";
+        let pub_src = concat!(
+            "package com.example;\n",
+            "import org.springframework.context.ApplicationEventPublisher;\n",
+            "import org.springframework.stereotype.Service;\n",
+            "@Service\n",
+            "public class PublisherSvc {\n",
+            "  private ApplicationEventPublisher publisher;\n",
+            "  public void fire() { publisher.publishEvent(new OrderPlacedEvent()); }\n",
+            "}\n",
+        );
+        let lis_java = "/project/src/main/java/com/example/ListenerSvc.java";
+        let lis_src = concat!(
+            "package com.example;\n",
+            "import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;\n",
+            "import org.springframework.context.event.EventListener;\n",
+            "import org.springframework.stereotype.Component;\n",
+            "@Component\n",
+            "@ConditionalOnProperty(name = \"app.notify.enabled\")\n",
+            "public class ListenerSvc {\n",
+            "  @EventListener\n",
+            "  public void onOrder(OrderPlacedEvent ev) {}\n",
+            "}\n",
+        );
+        let kt_lis = "/project/src/main/kotlin/com/example/KtListener.kt";
+        let kt_src = concat!(
+            "package com.example\n",
+            "import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty\n",
+            "import org.springframework.context.event.EventListener\n",
+            "import org.springframework.stereotype.Component\n",
+            "@Component\n",
+            "@ConditionalOnProperty(name = \"app.notify.enabled\")\n",
+            "class KtListener {\n",
+            "  @EventListener\n",
+            "  fun onOrder(ev: OrderPlacedEvent) {}\n",
+            "}\n",
+        );
+        let cfg_props_java = "/project/src/main/java/com/example/AppNotifyProps.java";
+        let cfg_props_src = concat!(
+            "package com.example;\n",
+            "import org.springframework.boot.context.properties.ConfigurationProperties;\n",
+            "@ConfigurationProperties(prefix = \"app.notify\")\n",
+            "public class AppNotifyProps {\n",
+            "  private boolean enabled = true;\n",
+            "}\n",
+        );
+        let yml = "/project/src/main/resources/application.yml";
+        let yml_src = "app:\n  notify:\n    enabled: true\n";
+        mock.add_file(pub_java, pub_src);
+        mock.add_file(lis_java, lis_src);
+        mock.add_file(kt_lis, kt_src);
+        mock.add_file(cfg_props_java, cfg_props_src);
+        mock.add_file(yml, yml_src);
+
+        // Legacy OpenIDEA (API 1.21): Java Spring Event markers & Java @ConditionalOnProperty / @ConfigurationProperties nav ARE active
+        let mut legacy = SpringPlugin::default();
+        let mut legacy_ctx = mock.context("ruyimg.spring");
+        legacy_ctx.api_version = "1.21".into();
+        legacy.activate(&legacy_ctx).unwrap();
+
+        let _ = legacy.index(&IndexDoc { path: yml.into(), text: yml_src.into(), symbols: vec![] });
+        let _ = legacy.index(&IndexDoc { path: cfg_props_java.into(), text: cfg_props_src.into(), symbols: vec![] });
+        let pub_edges_legacy = legacy.index(&IndexDoc { path: pub_java.into(), text: pub_src.into(), symbols: vec![] });
+        let lis_edges_legacy = legacy.index(&IndexDoc { path: lis_java.into(), text: lis_src.into(), symbols: vec![] });
+        assert!(pub_edges_legacy.markers.iter().any(|m| m.key.starts_with("event-listener#")));
+        assert!(lis_edges_legacy.markers.iter().any(|m| m.key.starts_with("prop#")));
+        let yml_pdoc = ProviderDoc {
+            path: yml.into(),
+            language: "yaml".into(),
+            version: 1,
+            text: yml_src.into(),
+        };
+        let yml_locs_legacy = legacy.definition(&yml_pdoc, Position::new(2, 6));
+        assert!(yml_locs_legacy.iter().any(|l| l.path == cfg_props_java));
+
+        // Modern OpenIDEA (API 1.23 / v0.1.60+): Java Event markers & Java property nav suppressed in auto mode,
+        // while Kotlin Event markers & Kotlin @Value nav remain active
+        let mut modern = SpringPlugin::default();
+        let mut modern_ctx = mock.context("ruyimg.spring");
+        modern_ctx.api_version = "1.23".into();
+        modern.activate(&modern_ctx).unwrap();
+        assert!(mock.subscriptions().contains(&EventKind::BuildSynced));
+        assert!(mock.subscriptions().contains(&EventKind::JavaClassesRedefined));
+        assert!(mock.subscriptions().contains(&EventKind::RunOutput));
+
+        let _ = modern.index(&IndexDoc { path: yml.into(), text: yml_src.into(), symbols: vec![] });
+        let _ = modern.index(&IndexDoc { path: cfg_props_java.into(), text: cfg_props_src.into(), symbols: vec![] });
+        let pub_edges_modern = modern.index(&IndexDoc { path: pub_java.into(), text: pub_src.into(), symbols: vec![] });
+        let lis_edges_modern = modern.index(&IndexDoc { path: lis_java.into(), text: lis_src.into(), symbols: vec![] });
+        let kt_edges_modern = modern.index(&IndexDoc { path: kt_lis.into(), text: kt_src.into(), symbols: vec![] });
+        assert!(pub_edges_modern.definitions.iter().any(|d| d.key.starts_with("event-pub#")));
+        assert!(!pub_edges_modern.markers.iter().any(|m| m.key.starts_with("event-listener#")));
+        assert!(!lis_edges_modern.markers.iter().any(|m| m.key.starts_with("prop#")));
+        assert!(kt_edges_modern.markers.iter().any(|m| m.key.starts_with("event-pub#")));
+        assert!(kt_edges_modern.markers.iter().any(|m| m.key.starts_with("prop#")));
+        let yml_locs_modern = modern.definition(&yml_pdoc, Position::new(2, 6));
+        assert!(!yml_locs_modern.iter().any(|l| l.path == cfg_props_java));
+
+        // Manual override "alwaysEnable" restores Java overlap features on API 1.23
+        mock.set_setting("builtinOverlapMode", r#""alwaysEnable""#);
+        let pub_edges_forced = modern.index(&IndexDoc { path: pub_java.into(), text: pub_src.into(), symbols: vec![] });
+        let lis_edges_forced = modern.index(&IndexDoc { path: lis_java.into(), text: lis_src.into(), symbols: vec![] });
+        assert!(pub_edges_forced.markers.iter().any(|m| m.key.starts_with("event-listener#")));
+        assert!(lis_edges_forced.markers.iter().any(|m| m.key.starts_with("prop#")));
+        let yml_locs_forced = modern.definition(&yml_pdoc, Position::new(2, 6));
+        assert!(yml_locs_forced.iter().any(|l| l.path == cfg_props_java));
+        mock.set_setting("builtinOverlapMode", r#""auto""#);
+
+        // RunOutput auto-discovers port & active profiles, BuildSynced / JavaClassesRedefined refresh cleanly
+        let inv = mock.invocation();
+        modern.handle_events(
+            &[
+                Event::Other {
+                    kind: "run-output".into(),
+                    data: "2026-12-14 INFO Tomcat started on port 9095 (http) with context path '/api'\nThe following 1 profile is active: \"prod\"\n".into(),
+                },
+                Event::Other {
+                    kind: "build-synced".into(),
+                    data: r#"{"tool":"maven","ok":true}"#.into(),
+                },
+                Event::Other {
+                    kind: "java-classes-redefined".into(),
+                    data: r#"{"session":"dbg-1","config":null,"classes":["com.example.PublisherSvc"],"error":null}"#.into(),
+                },
+            ],
+            &inv,
+        );
+        assert!(modern.discovered_run_urls.iter().any(|u| u == "http://localhost:9095/api/actuator"));
+        assert!(modern.discovered_run_profiles.iter().any(|p| p == "prod"));
+        assert!(modern.last_hotswap.is_some());
+
+        // WebTab open-in-tab & tab_message roundtrip
+        modern.run_command("open-in-tab", &inv, Some("beans")).unwrap();
+        assert!(modern.open_web_tabs.contains("spring:beans"));
+        modern
+            .handle(
+                "spring-tab",
+                ViewEvent::Other {
+                    kind: "tab-message".into(),
+                    data: r#"{"key":"spring:beans","text":"{\"op\":\"ready\"}"}"#.into(),
+                },
+                &inv,
+            )
+            .unwrap();
+        modern
+            .handle(
+                "spring-tab",
+                ViewEvent::Other {
+                    kind: "tab-closed".into(),
+                    data: r#"{"key":"spring:beans"}"#.into(),
+                },
+                &inv,
+            )
+            .unwrap();
+        assert!(!modern.open_web_tabs.contains("spring:beans"));
     }
 }

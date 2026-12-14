@@ -175,6 +175,13 @@ export interface ProjectSnapshot {
   discoveredProfiles: string[];
   locale: string;
   consoleHighlighting: boolean;
+  hostApiVersion?: string | null;
+  featureGates?: {
+    hostApi?: { major: number; minor: number } | null;
+    emitJavaEventMarkers: boolean;
+    emitJavaPropertyNav: boolean;
+    emitJavaBeanMarkers: boolean;
+  };
   starters: {
     badges?: string[];
     [key: string]: unknown;

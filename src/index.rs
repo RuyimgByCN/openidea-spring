@@ -1111,8 +1111,15 @@ pub fn compute_bean_graph(
 }
 
 /// Builds `DocumentIndexer` edges for cross-file navigation, Find Usages & Rename, and Gutter Markers.
-/// Deliberately omits Java `@Value` <-> config edges already handled by OpenIDEA's built-in JDT configuration bridge.
-pub fn build_document_index_edges(doc: &IndexDoc, root: &str, cache: &mut ProjectCache) -> Edges {
+/// Deliberately omits Java `@Value` <-> config edges already handled by OpenIDEA's built-in JDT configuration bridge,
+/// and gates Java Spring Event / Java property-key markers by `HostFeatureGates` to avoid duplicating
+/// native IDE features introduced in OpenIDEA v0.1.60 (API 1.23).
+pub fn build_document_index_edges(
+    doc: &IndexDoc,
+    root: &str,
+    cache: &mut ProjectCache,
+    gates: crate::model::HostFeatureGates,
+) -> Edges {
     if !should_index_path(&doc.path) {
         return Edges::default();
     }
@@ -1139,7 +1146,7 @@ pub fn build_document_index_edges(doc: &IndexDoc, root: &str, cache: &mut Projec
     let emit_java_bean_markers = if matches!(lang, "java")
         && (!facts.beans.is_empty() || !facts.injections.is_empty())
     {
-        openidea_plugin::host::setting_bool("showJavaBeanGutterMarkers").unwrap_or(false)
+        gates.emit_java_bean_markers
     } else {
         !matches!(lang, "java")
     };
@@ -1213,6 +1220,9 @@ pub fn build_document_index_edges(doc: &IndexDoc, root: &str, cache: &mut Projec
     }
 
     // 3. Spring Events -> bidirectional publisher <-> listener
+    // On OpenIDEA >= 1.23 (v0.1.60+), Java Spring Event gutter icons are built in (#9758),
+    // so only emit Java event gutter markers when `gates.emit_java_event_markers` is true.
+    let emit_event_markers = facts.is_kotlin || !matches!(lang, "java") || gates.emit_java_event_markers;
     for ev in &facts.event_sites {
         match ev.kind {
             EventKind::Publisher => {
@@ -1220,25 +1230,29 @@ pub fn build_document_index_edges(doc: &IndexDoc, root: &str, cache: &mut Projec
                     key: format!("event-pub#{}", ev.event_type),
                     range: ev.range,
                 });
-                edges.markers.push(Anchor {
-                    key: format!("event-listener#{}", ev.event_type),
-                    range: ev.range,
-                });
+                if emit_event_markers {
+                    edges.markers.push(Anchor {
+                        key: format!("event-listener#{}", ev.event_type),
+                        range: ev.range,
+                    });
+                }
             }
             EventKind::Listener => {
                 edges.definitions.push(Anchor {
                     key: format!("event-listener#{}", ev.event_type),
                     range: ev.range,
                 });
-                edges.markers.push(Anchor {
-                    key: format!("event-pub#{}", ev.event_type),
-                    range: ev.range,
-                });
+                if emit_event_markers {
+                    edges.markers.push(Anchor {
+                        key: format!("event-pub#{}", ev.event_type),
+                        range: ev.range,
+                    });
+                }
             }
         }
     }
 
-    // 4. Config properties (ONLY Kotlin + @ConditionalOnProperty + config declarations for Kotlin/ConditionalOnProperty)
+    // 4. Config properties (Kotlin + @ConditionalOnProperty gated by host API version)
     if let Some(cf) = &facts.config_file {
         for e in &cf.entries {
             edges.definitions.push(Anchor {
@@ -1249,7 +1263,7 @@ pub fn build_document_index_edges(doc: &IndexDoc, root: &str, cache: &mut Projec
     }
     for v in &facts.value_sites {
         if let Some(k) = &v.prop_key
-            && (facts.is_kotlin || v.is_conditional_on_property)
+            && (facts.is_kotlin || (v.is_conditional_on_property && gates.emit_java_property_nav))
         {
             let rk = normalize_relaxed_key(k);
             edges.references.push(Anchor {

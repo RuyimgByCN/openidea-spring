@@ -210,10 +210,20 @@ pub fn hover(
                 target_list.join("\n")
             ),
             WiringStatus::Missing => {
-                format!(
-                    "**Unresolved Spring Dependency**: no bean matching `{}`",
-                    inj.target_type
-                )
+                let sem = openidea_plugin::host::project_of(&doc.path)
+                    .and_then(|p| p.lsp_hover_info(&doc.path, at).ok().flatten())
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                match sem {
+                    Some(info) => format!(
+                        "**External / Unindexed Spring Dependency** `{}`\n\n---\n{info}",
+                        inj.target_type
+                    ),
+                    None => format!(
+                        "**Unresolved Spring Dependency**: no bean matching `{}`",
+                        inj.target_type
+                    ),
+                }
             }
             WiringStatus::OptionalMissing => {
                 format!(

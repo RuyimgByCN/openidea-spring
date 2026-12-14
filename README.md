@@ -24,6 +24,8 @@ IntelliJ IDEA-aligned Spring & Spring Boot developer suite for OpenIDEA, designe
 - `database.schema` *(Medium risk)* — reads column names, SQL types, nullability, and primary keys of a selected connected table in trusted projects for **Generate Spring Data JPA Entity & Repository** (never reads table rows or credentials; prompts with a `Permissions…` action if denied).
 - `net:127.0.0.1`, `net:localhost`, `net:ask`, `net.http:setting:actuatorUrls` — polling local or user-configured Spring Boot Actuator / runtime probe endpoints
 - `database.sources` — one-click syncing of `spring.datasource.*` connection details (and keychain password via `set_data_source_credential`) into OpenIDEA's Database Tool Window
+- `code.semantics` — queries language server hover signatures to enrich Spring bean and external JAR type hints
+- `run.output` — inspects Spring Boot Run/Debug console output to auto-discover active ports, profiles, and Actuator base paths
 - `java.agent` *(High risk, auto-derived from `[[contributes.javaAgents]]`)* — attaches `agent/openidea-spring-agent.jar` when enabled by the user
 
 ### Pure-Java Runtime Probe Agent Security
@@ -35,7 +37,7 @@ The optional probe agent (`agent-src/`) binds strictly to `127.0.0.1` on ports `
 openidea-spring/
 ├── plugin.toml              # Plugin manifest, commands, views, providers, snippets, templates
 ├── settings.schema.json     # Plugin settings schema
-├── Cargo.toml               # Rust WASI Preview 2 plugin crate (`openidea-plugin` v0.1.57, Plugin API 1.20)
+├── Cargo.toml               # Rust WASI Preview 2 plugin crate (`openidea-plugin` v0.1.60, Plugin API 1.23)
 ├── src/                     # Rust backend: parsers, index, providers, diagnostics, RPC host
 ├── web-src/                 # Vite + React + TypeScript WebView UI source (5 tabs + SVG graph)
 ├── web/                     # Built WebView assets referenced by `plugin.toml`

@@ -1,12 +1,13 @@
 use crate::boot_metadata::MetadataIndex;
 use crate::data_jpa::derived_method_completions;
 use crate::index::{BeanLookupIndex, ProjectCache};
-use crate::model::{EndpointKind, EventKind, SpringProjectModel, WiringStatus};
+use crate::model::{EndpointKind, EventKind, HostFeatureGates, SpringProjectModel, WiringStatus};
 use crate::parser_config::{config_entry_at, properties_to_yaml, yaml_to_properties};
 use crate::parser_java::convert_field_injection_to_constructor_at;
 use crate::text_util::{LineIndex, normalize_relaxed_key, position_contains, word_at};
 use openidea_plugin::providers::{
     CodeAction, CompletionItem, CompletionKind, CompletionList, Document, LineMarker,
+    ResolvableCompletionItem, ResolvableCompletionList,
 };
 use openidea_plugin::{ContentTab, Error, Location, PickItem, Position, Range, TextEdit, host};
 use std::collections::BTreeSet;
@@ -269,6 +270,116 @@ pub fn completion_list(
     CompletionList { items, incomplete }
 }
 
+/// Wraps Spring completions with lazy resolution tokens (`CompletionResolveProvider`, API 1.21)
+/// so rich Spring Boot metadata and bean documentation can load on selection.
+pub fn resolvable_completion_list(
+    cache: &mut ProjectCache,
+    doc: &Document,
+    at: Position,
+    trigger: Option<&str>,
+    active_profile: Option<&str>,
+) -> ResolvableCompletionList {
+    let list = completion_list(cache, doc, at, trigger, active_profile);
+    let is_config = matches!(doc.language.as_str(), "yaml" | "yml" | "properties");
+    let items = list
+        .items
+        .into_iter()
+        .map(|item| {
+            let data = match item.kind {
+                Some(CompletionKind::Property) => Some(format!("prop:{}", item.label)),
+                Some(CompletionKind::Reference) if !is_config => {
+                    Some(format!("qual:{}", item.label))
+                }
+                _ => None,
+            };
+            ResolvableCompletionItem { item, data }
+        })
+        .collect();
+    ResolvableCompletionList {
+        items,
+        incomplete: list.incomplete,
+    }
+}
+
+/// Lazily resolves documentation & details for a focused Spring completion item without
+/// mutating `label`, `insert_text`, or `replace`.
+pub fn resolve_completion_item(
+    cache: &mut ProjectCache,
+    doc: &Document,
+    resolvable: ResolvableCompletionItem,
+    active_profile: Option<&str>,
+) -> CompletionItem {
+    let mut out = resolvable.item;
+    let Some(token) = resolvable.data else {
+        return out;
+    };
+    let Some(model) = cache.model_for_doc(&doc.path, &doc.language, &doc.text, active_profile) else {
+        return out;
+    };
+
+    if let Some(prop_key) = token.strip_prefix("prop:") {
+        let meta_idx = model.metadata_index();
+        let eff = model.effective_properties(active_profile);
+        let rk = normalize_relaxed_key(prop_key);
+        let mut sections = Vec::new();
+        if let Some(meta) = meta_idx.get(prop_key) {
+            if out.detail.is_none() {
+                out.detail = Some(short_java_type(&meta.type_name));
+            }
+            sections.push(format!("**Spring Boot Property** `{}`", meta.name));
+            sections.push(format!("Type: `{}`", meta.type_name));
+            if let Some(def) = &meta.default_value {
+                sections.push(format!("Default: `{def}`"));
+            }
+            if !meta.description.is_empty() {
+                sections.push(meta.description.clone());
+            }
+            if meta.deprecated {
+                let repl = meta
+                    .replacement
+                    .as_deref()
+                    .map(|r| format!(" → `{r}`"))
+                    .unwrap_or_default();
+                sections.push(format!("> **Deprecated**{repl}"));
+            }
+        }
+        if let Some(active_val) = eff.iter().find(|p| p.relaxed_key == rk) {
+            sections.push(format!(
+                "Active (`{}`): `{}` *(from `{}`)*",
+                active_val.source_profile, active_val.masked_value, active_val.source_file
+            ));
+        }
+        if !sections.is_empty() {
+            out.documentation = Some(sections.join("\n\n"));
+        }
+    } else if let Some(qual) = token.strip_prefix("qual:") {
+        let matched: Vec<_> = model
+            .all_beans()
+            .into_iter()
+            .filter(|b| b.name == qual || b.qualifiers.iter().any(|(q, _)| q == qual))
+            .collect();
+        if !matched.is_empty() {
+            let lines: Vec<String> = matched
+                .iter()
+                .map(|b| {
+                    format!(
+                        "- `{}` ({}, scope `{}`)",
+                        b.class_fqn,
+                        b.stereotype.label(),
+                        b.scope
+                    )
+                })
+                .collect();
+            out.documentation = Some(format!(
+                "**Spring Bean Candidate** `{qual}`\n\n{}",
+                lines.join("\n")
+            ));
+        }
+    }
+
+    out
+}
+
 fn complete_config_keys(
     model: &SpringProjectModel,
     meta_idx: &MetadataIndex,
@@ -380,6 +491,7 @@ pub fn definition(
     doc: &Document,
     at: Position,
     active_profile: Option<&str>,
+    gates: HostFeatureGates,
 ) -> Vec<Location> {
     let Some(model) = cache.model_for_doc(&doc.path, &doc.language, &doc.text, active_profile) else {
         return Vec::new();
@@ -427,29 +539,31 @@ pub fn definition(
         }
     }
 
-    // 3. Spring Events -> bidirectional navigation
-    for ev in &facts.event_sites {
-        if position_contains(ev.range, at) {
-            let wanted = match ev.kind {
-                EventKind::Publisher => EventKind::Listener,
-                EventKind::Listener => EventKind::Publisher,
-            };
-            for f in model.files.values() {
-                for other in &f.event_sites {
-                    if other.kind == wanted && other.event_type == ev.event_type {
-                        out.push(SpringProjectModel::to_location(&other.file, other.range));
+    // 3. Spring Events -> bidirectional navigation (Java gated on host < 1.23 to avoid #9758 duplicate)
+    if facts.is_kotlin || gates.emit_java_event_markers {
+        for ev in &facts.event_sites {
+            if position_contains(ev.range, at) {
+                let wanted = match ev.kind {
+                    EventKind::Publisher => EventKind::Listener,
+                    EventKind::Listener => EventKind::Publisher,
+                };
+                for f in model.files.values() {
+                    for other in &f.event_sites {
+                        if other.kind == wanted && other.event_type == ev.event_type {
+                            out.push(SpringProjectModel::to_location(&other.file, other.range));
+                        }
                     }
                 }
-            }
-            if !out.is_empty() {
-                return out;
+                if !out.is_empty() {
+                    return out;
+                }
             }
         }
     }
 
-    // 4. Kotlin @Value / @ConditionalOnProperty -> config files (skipping Java @Value handled by OpenIDEA JDT)
+    // 4. Kotlin @Value / @ConditionalOnProperty -> config files (Java gated on host < 1.23 to avoid #9202 duplicate)
     for v in &facts.value_sites {
-        if (facts.is_kotlin || v.is_conditional_on_property)
+        if (facts.is_kotlin || (v.is_conditional_on_property && gates.emit_java_property_nav))
             && position_contains(v.key_range, at)
             && let Some(key) = &v.prop_key
         {
@@ -467,15 +581,17 @@ pub fn definition(
         }
     }
 
-    // 5. YAML/Properties -> Kotlin @Value or @ConfigurationProperties (Java handled by OpenIDEA JDT)
+    // 5. YAML/Properties -> Kotlin @Value or @ConfigurationProperties (Java gated on host < 1.23 to avoid #9202 duplicate)
     if let Some(cf) = &facts.config_file
         && let Some(entry) = config_entry_at(cf, at)
         && position_contains(entry.key_range, at)
     {
         for cls in model.all_config_prop_classes() {
-            for field in &cls.fields {
-                if normalize_relaxed_key(&field.full_key) == entry.relaxed_key {
-                    out.push(SpringProjectModel::to_location(&cls.file, field.range));
+            if !cls.file.ends_with(".java") || gates.emit_java_property_nav {
+                for field in &cls.fields {
+                    if normalize_relaxed_key(&field.full_key) == entry.relaxed_key {
+                        out.push(SpringProjectModel::to_location(&cls.file, field.range));
+                    }
                 }
             }
         }
@@ -793,7 +909,8 @@ pub fn resolve_code_action(
             .iter()
             .map(|t| PickItem::new(&t.bean_name, &t.bean_name).description(&t.class_name))
             .collect();
-        let chosen = host::pick("Select Bean Qualifier", &items)?;
+        let chosen = host::pick_at("Select Bean Qualifier", &doc.path, target_line, &items)
+            .or_else(|_| host::pick("Select Bean Qualifier", &items))?;
         let Some(bean_name) = chosen else {
             return Err(Error::Cancelled);
         };

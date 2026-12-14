@@ -74,6 +74,7 @@ pub fn gutter_actions(
     cache: &mut ProjectCache,
     doc: &Document,
     active_profile: Option<&str>,
+    gates: crate::model::HostFeatureGates,
 ) -> Vec<GutterAction> {
     let Some(model) = cache.model_for_doc(&doc.path, &doc.language, &doc.text, active_profile) else {
         return Vec::new();
@@ -82,9 +83,8 @@ pub fn gutter_actions(
         return Vec::new();
     };
     let mut actions = Vec::new();
-    let emit_bean_actions = facts.is_kotlin
-        || !doc.language.eq_ignore_ascii_case("java")
-        || openidea_plugin::host::setting_bool("showJavaBeanGutterMarkers").unwrap_or(false);
+    let emit_bean_actions =
+        facts.is_kotlin || !doc.language.eq_ignore_ascii_case("java") || gates.emit_java_bean_markers;
     if emit_bean_actions {
         for b in &facts.beans {
             actions.push(GutterAction {

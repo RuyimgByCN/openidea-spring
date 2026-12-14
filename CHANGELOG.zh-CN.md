@@ -1,3 +1,10 @@
+## 0.4.0（适配 OpenIDEA v0.1.60 / API 1.23）
+
+- 升级至 OpenIDEA `v0.1.60`（`engines.openidea = "^1.23"`），新增基于宿主 API 版本的 Java 功能去重开关（`HostFeatureGates`），在提供对应内置能力的版本自动避让并在旧版本中自动开启。
+- 新增编辑器标签页 `spring-tab`（`open-in-tab` 命令），与侧边栏视图协同工作。
+- 新增可选 `code.semantics` 外部类型签名悬停增强与 `run.output` 运行日志端口/Profile/Actuator 地址自动发现。
+- 接入光标附近选择列表 `host::pick_at`（含 `host::pick` 降级回退）、`build-synced`（失败同步跳过重扫）与 `java-classes-redefined` 事件刷新，并适配 `#9865` 控件主题令牌。
+
 ## 0.3.0（适配 OpenIDEA v0.1.58 / API 1.21）
 
 - 升级至 OpenIDEA `v0.1.58`（`engines.openidea = "^1.21"`），恢复底部状态栏图标样式、`runConsole.toolbar` 控制台工具栏与 API 1.21 分段设置控件。

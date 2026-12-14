@@ -14,6 +14,20 @@
       "default": "auto",
       "group": "General"
     },
+    "builtinOverlapMode": {
+      "type": "string",
+      "title": "Built-in IDE Spring overlap handling",
+      "description": "Controls features that OpenIDEA v0.1.60 (API 1.23) implements natively (Java Spring Event gutter icons and Java property-key navigation). Auto disables duplicates on API >= 1.23 while keeping them enabled on older OpenIDEA versions.",
+      "enum": ["auto", "alwaysEnable", "alwaysDisable"],
+      "enumOptions": [
+        { "value": "auto", "label": "Auto (By IDE Version)" },
+        { "value": "alwaysEnable", "label": "Always Enable" },
+        { "value": "alwaysDisable", "label": "Always Disable" }
+      ],
+      "presentation": "segmented",
+      "default": "auto",
+      "group": "General"
+    },
     "showJavaBeanGutterMarkers": {
       "type": "boolean",
       "title": "Show Java Bean gutter markers (legacy duplicate)",

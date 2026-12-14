@@ -56,6 +56,7 @@ export default function App() {
   const [refreshing, setRefreshing] = useState(false);
   const [initStatus, setInitStatus] = useState<InitStatus>(bridge.isHosted ? "loading" : "ready");
   const [initError, setInitError] = useState<string | null>(null);
+  const isWebTab = typeof window !== "undefined" && Boolean(window.openidea?.tab);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -118,7 +119,30 @@ export default function App() {
 
     void loadInit();
 
-    return () => off();
+    let offTab: (() => void) | undefined;
+    const applyTabParams = (rawParams: string | null | undefined) => {
+      if (!rawParams) return;
+      try {
+        const parsed = JSON.parse(rawParams) as { tab?: unknown; extra?: Record<string, unknown> };
+        const nextTab = parseTabId(parsed.tab);
+        if (nextTab) setActiveTab(nextTab);
+        if (typeof parsed.extra?.beanId === "string") setFocusedBeanId(parsed.extra.beanId);
+        if (typeof parsed.extra?.cron === "string") setInitialCron(parsed.extra.cron);
+      } catch {
+        // ignore invalid params
+      }
+    };
+    if (window.openidea?.tab) {
+      void window.openidea.tab.get().then((info) => {
+        if (info?.params) applyTabParams(info.params);
+      });
+      offTab = window.openidea.tab.onChange((info) => applyTabParams(info.params));
+    }
+
+    return () => {
+      off();
+      offTab?.();
+    };
   }, [applyInit, loadInit]);
 
   const t = getStrings(locale);
@@ -157,6 +181,15 @@ export default function App() {
           >
             {t.refreshIndex}
           </button>
+          {!isWebTab && bridge.isHosted && (
+            <button
+              type="button"
+              className="sp-btn"
+              onClick={() => void bridge.rpc("view.openInTab", { tab: activeTab })}
+            >
+              {t.openInTab}
+            </button>
+          )}
         </div>
       </header>
 

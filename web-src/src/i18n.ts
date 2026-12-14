@@ -1,6 +1,7 @@
 export interface Strings {
   appTitle: string;
   refreshIndex: string;
+  openInTab: string;
   activeProfile: string;
   noProject: string;
   initializing: string;
@@ -116,6 +117,7 @@ export interface Strings {
 const EN: Strings = {
   appTitle: "Spring & Spring Boot",
   refreshIndex: "Refresh Index",
+  openInTab: "Open in Tab",
   activeProfile: "Profile",
   noProject: "Open a Spring / Spring Boot project to inspect beans, routes, configuration, data & runtime.",
   initializing: "Loading Spring project data…",
@@ -232,6 +234,7 @@ const EN: Strings = {
 const ZH: Strings = {
   appTitle: "Spring & Spring Boot",
   refreshIndex: "刷新索引",
+  openInTab: "在标签页打开",
   activeProfile: "Profile",
   noProject: "请先打开一个 Spring / Spring Boot 项目以查看 Bean、端点、配置、数据层和运行时状态。",
   initializing: "正在加载 Spring 项目数据…",
