@@ -1,3 +1,10 @@
+## 0.4.2 (OpenIDEA v0.1.61 / API 1.24)
+
+- Built against OpenIDEA `v0.1.61` (`engines.openidea = "^1.24"`).
+- Refreshes open editor line markers immediately via `Project::refresh_line_markers(None)` on index, build sync, and settings changes.
+- Added live WebTab pill badges for `spring:runtime`, `spring:config`, and `spring:beans`, and fixed `runConsole.toolbar` `when` conditions for Spring Boot / JVM run configurations.
+- Indexes `spring.factories`, `AutoConfiguration.imports`, `@AutoConfiguration` bean classes, and `spring-configuration-metadata.json` / `additional-spring-configuration-metadata.json` via `[[contributes.documentIndexers]].filenames` with incremental `FileSaved`/`FilesChanged` updates.
+
 ## 0.4.1 (OpenIDEA v0.1.60 / API 1.23)
 
 - Updated `BeansTab` layout to full-height flex so **Dependency Graph** mode expands to fill the entire viewport height.

@@ -1,3 +1,10 @@
+## 0.4.2（适配 OpenIDEA v0.1.61 / API 1.24）
+
+- 基于 OpenIDEA `v0.1.61`（`engines.openidea = "^1.24"`）构建。
+- 在全量索引、构建同步与设置变更后调用 `Project::refresh_line_markers(None)` 即时刷新编辑器装订线图标。
+- 为 `spring:runtime`、`spring:config`、`spring:beans` 新增 WebTab 状态徽章，并修复运行控制台工具栏对 Spring Boot / JVM 配置的 `when` 条件。
+- 通过 `[[contributes.documentIndexers]].filenames` 索引 `spring.factories`、`AutoConfiguration.imports`、`@AutoConfiguration` Bean 与 `spring-configuration-metadata.json`，并支持保存/变更时增量刷新自定义元数据。
+
 ## 0.4.1（适配 OpenIDEA v0.1.60 / API 1.23）
 
 - 将「Bean 与依赖图」布局重构为全高 Flex 布局，切换到 **依赖图** 模式时画布自动铺满整个视图高度。
