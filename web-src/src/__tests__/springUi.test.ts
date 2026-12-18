@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BridgeClient, filterEndpoints, layoutBeanGraph, selectGraphSubset } from "../bridge";
+import { clampSplitRatio } from "../components/BeansTab";
 import { getStrings } from "../i18n";
 import { DEMO_SNAPSHOT, type BeanGraphEdge, type BeanItem, type InitPayload } from "../types";
 
@@ -255,5 +256,18 @@ describe("Spring WebView BridgeClient & helpers", () => {
     expect(ids.has("B180")).toBe(true);
     expect(ids.has("B210")).toBe(true);
     expect(ids.has("B211")).toBe(true);
+  });
+
+  it("clamps resizable BeansTab split ratios and uses full-height flex layout", () => {
+    expect(clampSplitRatio(0.1, 0.2, 0.8)).toBe(0.2);
+    expect(clampSplitRatio(0.95, 0.2, 0.8)).toBe(0.8);
+    expect(clampSplitRatio(0.48, 0.2, 0.8)).toBe(0.48);
+    expect(clampSplitRatio(Number.NaN, 0.2, 0.8)).toBe(0.2);
+
+    const css = readFileSync(path.resolve(import.meta.dirname, "../styles.css"), "utf8");
+    expect(css).toContain(".sp-beans-tab");
+    expect(css).toContain(".sp-splitter-h");
+    expect(css).toContain(".sp-splitter-v");
+    expect(css).toContain("touch-action: none");
   });
 });

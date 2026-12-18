@@ -485,3 +485,133 @@ body,
   text-align: center;
   color: var(--sp-fg-muted);
 }
+
+.sp-beans-tab {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sp-beans-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.sp-beans-graph-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 140px;
+  overflow: hidden;
+}
+
+.sp-beans-graph-pane .sp-graph-wrap {
+  flex: 1 1 auto;
+  min-height: 140px;
+  height: 100%;
+  touch-action: none;
+}
+
+.sp-splitter-h {
+  flex: 0 0 8px;
+  cursor: row-resize;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+  touch-action: none;
+}
+
+.sp-splitter-h::after {
+  content: "";
+  width: 44px;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--sp-border);
+  transition: background-color 0.12s ease;
+}
+
+.sp-splitter-h:hover::after,
+.sp-splitter-h.dragging::after {
+  background: var(--sp-success);
+}
+
+.sp-beans-bottom {
+  flex: 1 1 auto;
+  min-height: 140px;
+  display: flex;
+  flex-direction: row;
+  overflow: hidden;
+}
+
+.sp-beans-list-pane {
+  min-width: 180px;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow: hidden;
+}
+
+.sp-beans-list-pane .sp-table-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+}
+
+.sp-splitter-v {
+  flex: 0 0 8px;
+  cursor: col-resize;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+  touch-action: none;
+}
+
+.sp-splitter-v::after {
+  content: "";
+  width: 3px;
+  height: 44px;
+  border-radius: 2px;
+  background: var(--sp-border);
+  transition: background-color 0.12s ease;
+}
+
+.sp-splitter-v:hover::after,
+.sp-splitter-v.dragging::after {
+  background: var(--sp-success);
+}
+
+.sp-beans-detail-pane {
+  flex: 1 1 auto;
+  min-width: 200px;
+  min-height: 0;
+  overflow: auto;
+}
+
+@media (max-width: 640px) {
+  .sp-beans-bottom {
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .sp-splitter-v {
+    display: none;
+  }
+
+  .sp-beans-list-pane {
+    flex: 1 1 auto !important;
+    min-width: 0;
+  }
+
+  .sp-beans-detail-pane {
+    min-width: 0;
+  }
+}

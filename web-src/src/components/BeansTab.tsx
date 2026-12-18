@@ -1,10 +1,17 @@
-import { useDeferredValue, useEffect, useMemo, useState } from "react";
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { bridge, layoutBeanGraph, selectGraphSubset } from "../bridge";
 import type { Strings } from "../i18n";
 import type { BeanItem, ProjectSnapshot } from "../types";
 
 const GRAPH_NODE_CAP = 80;
 const BEAN_TABLE_STEP = 100;
+const DEFAULT_VERTICAL_SPLIT = 0.48;
+const DEFAULT_HORIZONTAL_SPLIT = 0.5;
+
+export function clampSplitRatio(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min;
+  return Math.min(max, Math.max(min, value));
+}
 
 interface Props {
   snapshot: ProjectSnapshot;
@@ -31,6 +38,11 @@ export function BeansTab({ snapshot, t, focusedBeanId, onSelectBean }: Props) {
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [dragOrigin, setDragOrigin] = useState<{ x: number; y: number } | null>(null);
+  const [splitRatio, setSplitRatio] = useState(DEFAULT_VERTICAL_SPLIT);
+  const [horizontalRatio, setHorizontalRatio] = useState(DEFAULT_HORIZONTAL_SPLIT);
+  const [resizingAxis, setResizingAxis] = useState<"vertical" | "horizontal" | null>(null);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const bottomRef = useRef<HTMLDivElement | null>(null);
 
   const stereotypes = useMemo(() => {
     const set = new Set<string>();
@@ -145,10 +157,11 @@ export function BeansTab({ snapshot, t, focusedBeanId, onSelectBean }: Props) {
           const isSel = selectedBean?.id === b.id;
           const accent = node.inCycle ? "#f75464" : stereotypeColor(b.stereotype);
           return (
-            <g
+              <g
               key={b.id}
               transform={`translate(${node.x}, ${node.y})`}
               style={{ cursor: "pointer" }}
+              onPointerDown={(ev) => ev.stopPropagation()}
               onClick={(ev) => {
                 ev.stopPropagation();
                 onSelectBean(b.id);
@@ -211,7 +224,7 @@ export function BeansTab({ snapshot, t, focusedBeanId, onSelectBean }: Props) {
   };
 
   return (
-    <div className="sp-split">
+    <div className="sp-beans-tab">
       {snapshot.cycles.length > 0 && (
         <div className="sp-banner danger">
           <strong>{t.beans.cycleWarning} ({snapshot.cycles.length}):</strong>{" "}
@@ -273,9 +286,16 @@ export function BeansTab({ snapshot, t, focusedBeanId, onSelectBean }: Props) {
       {filteredBeans.length === 0 ? (
         <div className="sp-card sp-empty">{t.beans.noBeans}</div>
       ) : (
-        <>
+        <div className="sp-beans-body" ref={bodyRef}>
           {(mode === "split" || mode === "graph") && (
-            <>
+            <div
+              className="sp-beans-graph-pane"
+              style={
+                mode === "graph"
+                  ? { flex: "1 1 auto" }
+                  : { flex: `0 0 ${(splitRatio * 100).toFixed(2)}%` }
+              }
+            >
               {graphSubset.truncated && (
                 <div className="sp-banner">
                   {t.beans.graphFocusedNotice}: {graphSubset.beans.length} / {graphSubset.totalCount}
@@ -283,28 +303,44 @@ export function BeansTab({ snapshot, t, focusedBeanId, onSelectBean }: Props) {
               )}
               <div
                 className="sp-graph-wrap"
-                style={{ height: mode === "graph" ? 420 : 270 }}
-                onMouseDown={(e) => setDragOrigin({ x: e.clientX - pan.x, y: e.clientY - pan.y })}
-                onMouseMove={(e) => {
+                onPointerDown={(e) => {
+                  if (e.button !== 0) return;
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                  setDragOrigin({ x: e.clientX - pan.x, y: e.clientY - pan.y });
+                }}
+                onPointerMove={(e) => {
                   if (dragOrigin) {
                     setPan({ x: e.clientX - dragOrigin.x, y: e.clientY - dragOrigin.y });
                   }
                 }}
-                onMouseUp={() => setDragOrigin(null)}
-                onMouseLeave={() => setDragOrigin(null)}
+                onPointerUp={(e) => {
+                  if (dragOrigin && e.currentTarget.hasPointerCapture(e.pointerId)) {
+                    e.currentTarget.releasePointerCapture(e.pointerId);
+                  }
+                  setDragOrigin(null);
+                }}
+                onPointerCancel={() => setDragOrigin(null)}
+                onWheel={(e) => {
+                  e.preventDefault();
+                  const delta = e.deltaY < 0 ? 0.1 : -0.1;
+                  setZoom((z) => Math.min(2.5, Math.max(0.35, +(z + delta).toFixed(2))));
+                }}
               >
-                <div className="sp-graph-controls">
+                <div
+                  className="sp-graph-controls"
+                  onPointerDown={(e) => e.stopPropagation()}
+                >
                   <button
                     type="button"
                     className="sp-btn"
-                    onClick={() => setZoom((z) => Math.min(2.2, +(z + 0.15).toFixed(2)))}
+                    onClick={() => setZoom((z) => Math.min(2.5, +(z + 0.15).toFixed(2)))}
                   >
                     {t.beans.zoomIn}
                   </button>
                   <button
                     type="button"
                     className="sp-btn"
-                    onClick={() => setZoom((z) => Math.max(0.45, +(z - 0.15).toFixed(2)))}
+                    onClick={() => setZoom((z) => Math.max(0.35, +(z - 0.15).toFixed(2)))}
                   >
                     {t.beans.zoomOut}
                   </button>
@@ -361,13 +397,47 @@ export function BeansTab({ snapshot, t, focusedBeanId, onSelectBean }: Props) {
                   </g>
                 </svg>
               </div>
-            </>
+            </div>
+          )}
+
+          {mode === "split" && (
+            <div
+              role="separator"
+              aria-orientation="horizontal"
+              className={`sp-splitter-h ${resizingAxis === "vertical" ? "dragging" : ""}`}
+              onPointerDown={(e) => {
+                if (e.button !== 0) return;
+                e.currentTarget.setPointerCapture(e.pointerId);
+                setResizingAxis("vertical");
+              }}
+              onPointerMove={(e) => {
+                if (resizingAxis !== "vertical" || !bodyRef.current) return;
+                const rect = bodyRef.current.getBoundingClientRect();
+                if (rect.height <= 0) return;
+                setSplitRatio(clampSplitRatio((e.clientY - rect.top) / rect.height, 0.2, 0.8));
+              }}
+              onPointerUp={(e) => {
+                if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                  e.currentTarget.releasePointerCapture(e.pointerId);
+                }
+                setResizingAxis(null);
+              }}
+              onPointerCancel={() => setResizingAxis(null)}
+              onDoubleClick={() => setSplitRatio(DEFAULT_VERTICAL_SPLIT)}
+            />
           )}
 
           {(mode === "split" || mode === "table") && (
-            <div className="sp-grid-2">
-              <div className="sp-split">
-                <div className="sp-table-wrap" style={{ maxHeight: 280 }}>
+            <div className="sp-beans-bottom" ref={bottomRef}>
+              <div
+                className="sp-beans-list-pane"
+                style={
+                  selectedBean
+                    ? { flex: `0 0 ${(horizontalRatio * 100).toFixed(2)}%` }
+                    : { flex: "1 1 auto" }
+                }
+              >
+                <div className="sp-table-wrap">
                   <table className="sp-table">
                     <thead>
                       <tr>
@@ -417,95 +487,123 @@ export function BeansTab({ snapshot, t, focusedBeanId, onSelectBean }: Props) {
               </div>
 
               {selectedBean && (
-                <div className="sp-card">
-                  <div className="sp-card-title">
-                    <span>
-                      {selectedBean.className}{" "}
-                      <span className="sp-mono sp-muted">({selectedBean.name})</span>
-                    </span>
-                    <button
-                      type="button"
-                      className="sp-btn primary"
-                      onClick={() => openLocation(selectedBean.file, selectedBean.line)}
-                    >
-                      {t.beans.openSource}
-                    </button>
-                  </div>
-                  <div className="sp-chips" style={{ marginBottom: 8 }}>
-                    <span className="sp-chip green">{selectedBean.stereotypeLabel}</span>
-                    <span className="sp-chip">scope: {selectedBean.scope}</span>
-                    {selectedBean.isPrimary && <span className="sp-chip blue">@Primary</span>}
-                    {selectedBean.profiles.map((p) => (
-                      <span key={p} className="sp-chip warn">
-                        @Profile({p})
+                <>
+                  <div
+                    role="separator"
+                    aria-orientation="vertical"
+                    className={`sp-splitter-v ${resizingAxis === "horizontal" ? "dragging" : ""}`}
+                    onPointerDown={(e) => {
+                      if (e.button !== 0) return;
+                      e.currentTarget.setPointerCapture(e.pointerId);
+                      setResizingAxis("horizontal");
+                    }}
+                    onPointerMove={(e) => {
+                      if (resizingAxis !== "horizontal" || !bottomRef.current) return;
+                      const rect = bottomRef.current.getBoundingClientRect();
+                      if (rect.width <= 0) return;
+                      setHorizontalRatio(
+                        clampSplitRatio((e.clientX - rect.left) / rect.width, 0.22, 0.78),
+                      );
+                    }}
+                    onPointerUp={(e) => {
+                      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                        e.currentTarget.releasePointerCapture(e.pointerId);
+                      }
+                      setResizingAxis(null);
+                    }}
+                    onPointerCancel={() => setResizingAxis(null)}
+                    onDoubleClick={() => setHorizontalRatio(DEFAULT_HORIZONTAL_SPLIT)}
+                  />
+                  <div className="sp-card sp-beans-detail-pane">
+                    <div className="sp-card-title">
+                      <span>
+                        {selectedBean.className}{" "}
+                        <span className="sp-mono sp-muted">({selectedBean.name})</span>
                       </span>
-                    ))}
-                    {selectedBean.qualifiers.map((q) => (
-                      <span key={q} className="sp-chip">
-                        @Qualifier({q})
-                      </span>
-                    ))}
-                  </div>
-                  <div className="sp-muted" style={{ fontWeight: 600, marginBottom: 4 }}>
-                    {t.beans.dependencies} ({selectedBean.dependencies.length})
-                  </div>
-                  {selectedBean.dependencies.length === 0 ? (
-                    <div className="sp-muted" style={{ marginBottom: 8 }}>
-                      —
+                      <button
+                        type="button"
+                        className="sp-btn primary"
+                        onClick={() => openLocation(selectedBean.file, selectedBean.line)}
+                      >
+                        {t.beans.openSource}
+                      </button>
                     </div>
-                  ) : (
                     <div className="sp-chips" style={{ marginBottom: 8 }}>
-                      {selectedBean.dependencies.map((d, i) => (
-                        <button
-                          key={`${d.field}-${i}`}
-                          type="button"
-                          className="sp-btn"
-                          onClick={() => {
-                            if (d.resolvedIds[0]) onSelectBean(d.resolvedIds[0]);
-                          }}
-                        >
-                          <span className="sp-mono">{d.field}</span>:{" "}
-                          <span className="sp-mono">{d.targetType}</span>
-                          <span
-                            className={`sp-chip ${
-                              d.status === "resolved"
-                                ? "green"
-                                : d.status === "ambiguous"
-                                  ? "warn"
-                                  : "danger"
-                            }`}
+                      <span className="sp-chip green">{selectedBean.stereotypeLabel}</span>
+                      <span className="sp-chip">scope: {selectedBean.scope}</span>
+                      {selectedBean.isPrimary && <span className="sp-chip blue">@Primary</span>}
+                      {selectedBean.profiles.map((p) => (
+                        <span key={p} className="sp-chip warn">
+                          @Profile({p})
+                        </span>
+                      ))}
+                      {selectedBean.qualifiers.map((q) => (
+                        <span key={q} className="sp-chip">
+                          @Qualifier({q})
+                        </span>
+                      ))}
+                    </div>
+                    <div className="sp-muted" style={{ fontWeight: 600, marginBottom: 4 }}>
+                      {t.beans.dependencies} ({selectedBean.dependencies.length})
+                    </div>
+                    {selectedBean.dependencies.length === 0 ? (
+                      <div className="sp-muted" style={{ marginBottom: 8 }}>
+                        —
+                      </div>
+                    ) : (
+                      <div className="sp-chips" style={{ marginBottom: 8 }}>
+                        {selectedBean.dependencies.map((d, i) => (
+                          <button
+                            key={`${d.field}-${i}`}
+                            type="button"
+                            className="sp-btn"
+                            onClick={() => {
+                              if (d.resolvedIds[0]) onSelectBean(d.resolvedIds[0]);
+                            }}
                           >
-                            {d.status}
-                          </span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
+                            <span className="sp-mono">{d.field}</span>:{" "}
+                            <span className="sp-mono">{d.targetType}</span>
+                            <span
+                              className={`sp-chip ${
+                                d.status === "resolved"
+                                  ? "green"
+                                  : d.status === "ambiguous"
+                                    ? "warn"
+                                    : "danger"
+                              }`}
+                            >
+                              {d.status}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
 
-                  <div className="sp-muted" style={{ fontWeight: 600, marginBottom: 4 }}>
-                    {t.beans.dependents} ({incomingForSelected.length})
-                  </div>
-                  {incomingForSelected.length === 0 ? (
-                    <div className="sp-muted">—</div>
-                  ) : (
-                    <div className="sp-chips">
-                      {incomingForSelected.map(({ edge, from }, i) => (
-                        <button
-                          key={`${edge.fromId}-${i}`}
-                          type="button"
-                          className="sp-btn"
-                          onClick={() => onSelectBean(edge.fromId)}
-                        >
-                          {from?.className ?? edge.fromId}
-                        </button>
-                      ))}
+                    <div className="sp-muted" style={{ fontWeight: 600, marginBottom: 4 }}>
+                      {t.beans.dependents} ({incomingForSelected.length})
                     </div>
-                  )}
-                </div>
+                    {incomingForSelected.length === 0 ? (
+                      <div className="sp-muted">—</div>
+                    ) : (
+                      <div className="sp-chips">
+                        {incomingForSelected.map(({ edge, from }, i) => (
+                          <button
+                            key={`${edge.fromId}-${i}`}
+                            type="button"
+                            className="sp-btn"
+                            onClick={() => onSelectBean(edge.fromId)}
+                          >
+                            {from?.className ?? edge.fromId}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </>
               )}
             </div>
           )}
-        </>
+        </div>
       )}
     </div>
   );
