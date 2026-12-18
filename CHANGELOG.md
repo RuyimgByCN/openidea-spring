@@ -1,3 +1,7 @@
+## 0.4.3 (OpenIDEA v0.1.61 / API 1.24)
+
+- Assigned distinct OpenIDEA built-in icons (`refresh`, `open-in-tool-window`, `web`, `eyedropper`) to the `services.toolbar` and `runConsole.toolbar` commands so toolbar buttons no longer repeat the plugin icon.
+
 ## 0.4.2 (OpenIDEA v0.1.61 / API 1.24)
 
 - Built against OpenIDEA `v0.1.61` (`engines.openidea = "^1.24"`).

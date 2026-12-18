@@ -1,12 +1,12 @@
 id = "ruyimg.spring"
 name = "Spring & Spring Boot"
-version = "0.4.2"
+version = "0.4.3"
 description = "IntelliJ IDEA-aligned Spring & Spring Boot developer suite for OpenIDEA (zero duplication of built-in IDE Spring features): Bean DI index & interactive Dependency Graph, Core/Web/Data/Config/SpEL/Cron inspections & quick fixes, Constructor Injection refactoring, Spring Boot Config completion/hover/profile diff/YAML↔Properties converter, WebFlux & @HttpExchange endpoints, Spring Data JPA derived query engine & @Query SQL injection, 6-field Cron explainer, Services tool window, Actuator monitor, optional pure-Java Runtime Probe Agent, Console log highlighting, Datasource sync, and Spring templates."
 description-file = "DESCRIPTION.md"
 authors = ["ruyimg"]
 homepage = "https://github.com/RuyimgByCN/openidea-spring"
 license = "Apache-2.0"
-change-notes = "0.4.2 — OpenIDEA v0.1.61 (API 1.24): refreshes open editor line markers via Project::refresh_line_markers, adds WebTab pill badges for Runtime/Config/Beans, fixes runConsole.toolbar when clause for JVM/Spring Boot configs, and indexes spring.factories, AutoConfiguration.imports, @AutoConfiguration classes, and spring-configuration-metadata.json via documentIndexers.filenames."
+change-notes = "0.4.3 — Assign distinct OpenIDEA built-in icons (refresh, open-in-tool-window, web, eyedropper) to the services.toolbar and runConsole.toolbar commands so toolbar buttons no longer repeat the plugin icon."
 change-notes-file = "CHANGELOG.md"
 categories = ["frameworks", "tools"]
 icon = "icons/spring.svg"
@@ -260,6 +260,7 @@ category = "Spring"
 [[contributes.commands]]
 id = "open-runtime"
 title = "Spring: Open Runtime & Actuator"
+icon = "open-in-tool-window"
 category = "Spring"
 
 [[contributes.commands]]
@@ -332,16 +333,19 @@ category = "Spring › Runtime"
 [[contributes.commands]]
 id = "refresh-runtime"
 title = "Spring: Refresh Runtime Instances"
+icon = "refresh"
 category = "Spring › Runtime"
 
 [[contributes.commands]]
 id = "open-runtime-browser"
 title = "Spring: Open Application URL in Browser"
+icon = "web"
 category = "Spring › Runtime"
 
 [[contributes.commands]]
 id = "toggle-console-highlight"
 title = "Spring: Toggle Spring Boot Console Highlighting"
+icon = "eyedropper"
 category = "Spring › Runtime"
 
 [[contributes.commands]]
