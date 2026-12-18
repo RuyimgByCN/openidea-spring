@@ -478,12 +478,12 @@ command = "open-runtime"
 [[contributes.menus]]
 menu = "runConsole.toolbar"
 command = "open-runtime-browser"
-when = "runConfigKind == java || runConfigKind == kotlin"
+when = "runConfigKind == spring-boot || runConfigKind == application || runConfigKind == jar-application || runConfigKind == java-file || runConfigKind == maven || runConfigKind == gradle"
 
 [[contributes.menus]]
 menu = "runConsole.toolbar"
 command = "toggle-console-highlight"
-when = "runConfigKind == java || runConfigKind == kotlin"
+when = "runConfigKind == spring-boot || runConfigKind == application || runConfigKind == jar-application || runConfigKind == java-file || runConfigKind == maven || runConfigKind == gradle"
 
 # --- Keymaps ---
 

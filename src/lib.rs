@@ -298,9 +298,13 @@ impl SpringPlugin {
     }
 
     fn refresh_open_line_markers(&self, ctx: Option<&Invocation<'_>>, root: Option<&str>) {
-        if let Some(proj) = ctx.and_then(|c| c.project()) {
-            let _ = proj.refresh_line_markers(None);
-            return;
+        let ctx_proj = ctx.and_then(|c| c.project());
+        if let Some(ref proj) = ctx_proj {
+            let matches_root = root.is_none_or(|r| proj.root().ok().as_deref() == Some(r));
+            if matches_root {
+                let _ = proj.refresh_line_markers(None);
+                return;
+            }
         }
         if let Ok(projects) = host::projects() {
             let target = root.and_then(|r| {
@@ -308,10 +312,29 @@ impl SpringPlugin {
                     .iter()
                     .find(|p| p.root().ok().as_deref() == Some(r))
             });
-            if let Some(proj) = target.or_else(|| projects.first()) {
+            if let Some(proj) = target.or(ctx_proj.as_ref()).or_else(|| projects.first()) {
                 let _ = proj.refresh_line_markers(None);
             }
         }
+    }
+
+    fn format_badge_count(n: usize) -> String {
+        if n > 99 {
+            "99+".to_owned()
+        } else {
+            n.to_string()
+        }
+    }
+
+    fn sanitize_badge_tooltip(s: &str) -> String {
+        let mut out = String::new();
+        for ch in s.chars().filter(|c| !c.is_control()) {
+            if out.len() + ch.len_utf8() > 128 {
+                break;
+            }
+            out.push(ch);
+        }
+        out
     }
 
     fn sync_web_tab_badges(&self, root: Option<&str>) {
@@ -323,8 +346,11 @@ impl SpringPlugin {
             match key.as_str() {
                 "spring:runtime" => {
                     if !self.runtime_instances.is_empty() {
-                        let count = self.runtime_instances.len().to_string();
-                        let tooltip = format!("{} live instance(s)", self.runtime_instances.len());
+                        let count = Self::format_badge_count(self.runtime_instances.len());
+                        let tooltip = Self::sanitize_badge_tooltip(&format!(
+                            "{} live instance(s)",
+                            self.runtime_instances.len()
+                        ));
                         let _ = host::set_web_tab_badge(
                             "spring-tab",
                             key,
@@ -344,14 +370,23 @@ impl SpringPlugin {
                 }
                 "spring:config" => {
                     if let Some(profile) = active.as_deref().filter(|s| !s.is_empty()) {
-                        let short: String = profile.chars().take(4).collect();
-                        let tooltip = format!("Active profile: {profile}");
+                        let clean: String = profile.chars().filter(|c| !c.is_control()).collect();
+                        let short_raw: String = clean.chars().take(4).collect();
+                        let short = if short_raw.is_empty() {
+                            String::new()
+                        } else if short_raw.bytes().all(|b| b.is_ascii_digit()) {
+                            format!("p{short_raw}").chars().take(4).collect()
+                        } else {
+                            short_raw
+                        };
+                        let tooltip =
+                            Self::sanitize_badge_tooltip(&format!("Active profile: {clean}"));
                         let _ = host::set_web_tab_badge(
                             "spring-tab",
                             key,
                             TabBadge::Accent,
-                            Some(&short),
-                            Some(&tooltip),
+                            (!short.is_empty()).then_some(short.as_str()),
+                            (!tooltip.is_empty()).then_some(tooltip.as_str()),
                         );
                     } else {
                         let _ = host::set_web_tab_badge(
@@ -385,8 +420,10 @@ impl SpringPlugin {
                         })
                         .unwrap_or(0);
                     if issues > 0 {
-                        let count = issues.to_string();
-                        let tooltip = format!("{issues} bean wiring issue(s)");
+                        let count = Self::format_badge_count(issues);
+                        let tooltip = Self::sanitize_badge_tooltip(&format!(
+                            "{issues} bean wiring issue(s)"
+                        ));
                         let _ = host::set_web_tab_badge(
                             "spring-tab",
                             key,
@@ -883,12 +920,12 @@ impl SpringPlugin {
         let mut wt = WebTab::new("spring-tab", &key, tab_label);
         wt.placement = TabPlacement::BesideRight;
         wt.params = Some(json!({ "tab": norm_tab, "extra": extra }).to_string());
-        if !self.runtime_instances.is_empty() {
+        if norm_tab == "runtime" && !self.runtime_instances.is_empty() {
             wt.badge = Some(TabBadge::Success);
-            wt.badge_tooltip = Some(format!(
+            wt.badge_tooltip = Some(Self::sanitize_badge_tooltip(&format!(
                 "{} live instance(s)",
                 self.runtime_instances.len()
-            ));
+            )));
         }
         let _ = host::open_web_tab(&wt);
         let cur = self.current_root();
@@ -2183,7 +2220,20 @@ impl Plugin for SpringPlugin {
         for ev in events {
             match ev {
                 Event::FileSaved(path) => {
-                    if should_index_path(path)
+                    if !is_ignored_build_path(path)
+                        && crate::index::is_spring_metadata_filename(path)
+                    {
+                        if crate::index::is_spring_metadata_json_filename(path)
+                            && let Some(project) = host::project_of(path).or_else(|| ctx.project())
+                            && let Ok(root) = project.root()
+                            && let Ok(text) = project.read_file(path)
+                        {
+                            let parsed = crate::boot_metadata::parse_metadata_json(&text);
+                            self.cache.upsert_custom_metadata_file(&root, path, parsed);
+                            self.last_project_root = Some(root);
+                            model_dirty = true;
+                        }
+                    } else if should_index_path(path)
                         && let Some(project) = host::project_of(path).or_else(|| ctx.project())
                         && let Ok(root) = project.root()
                         && let Ok(text) = project.read_file(path)
@@ -2207,6 +2257,8 @@ impl Plugin for SpringPlugin {
                                 if let Some(model) = self.cache.projects.get_mut(&root) {
                                     model.files.clear();
                                     model.file_hashes.clear();
+                                    model.custom_metadata_files.clear();
+                                    model.custom_metadata.clear();
                                     model.scanned = false;
                                     model.config_bootstrapped = false;
                                     model.scan_partial = false;
@@ -2221,7 +2273,9 @@ impl Plugin for SpringPlugin {
                                     .chain(&batch.modified)
                                     .chain(&batch.removed)
                                 {
-                                    if should_index_path(path) {
+                                    if crate::index::is_spring_metadata_filename(path) {
+                                        self.cache.remove_custom_metadata_file(&root, path);
+                                    } else if should_index_path(path) {
                                         self.cache.invalidate_file_path(&root, path);
                                     }
                                 }
@@ -2234,23 +2288,37 @@ impl Plugin for SpringPlugin {
                             model_dirty = true;
                         } else {
                             for path in batch.created.iter().chain(&batch.modified) {
-                                if !is_ignored_build_path(path)
-                                    && should_index_path(path)
-                                    && let Ok(text) = project.read_file(path)
-                                {
-                                    self.cache.update_file_lazy(
-                                        &root,
-                                        path,
-                                        detect_language_from_path(path),
-                                        &text,
-                                    );
-                                    model_dirty = true;
+                                if !is_ignored_build_path(path) {
+                                    if crate::index::is_spring_metadata_filename(path) {
+                                        if crate::index::is_spring_metadata_json_filename(path)
+                                            && let Ok(text) = project.read_file(path)
+                                        {
+                                            let parsed = crate::boot_metadata::parse_metadata_json(&text);
+                                            self.cache.upsert_custom_metadata_file(&root, path, parsed);
+                                            model_dirty = true;
+                                        }
+                                    } else if should_index_path(path)
+                                        && let Ok(text) = project.read_file(path)
+                                    {
+                                        self.cache.update_file_lazy(
+                                            &root,
+                                            path,
+                                            detect_language_from_path(path),
+                                            &text,
+                                        );
+                                        model_dirty = true;
+                                    }
                                 }
                             }
                             for removed in &batch.removed {
-                                if !is_ignored_build_path(removed) && should_index_path(removed) {
-                                    self.cache.remove_file_lazy(&root, removed);
-                                    model_dirty = true;
+                                if !is_ignored_build_path(removed) {
+                                    if crate::index::is_spring_metadata_filename(removed) {
+                                        self.cache.remove_custom_metadata_file(&root, removed);
+                                        model_dirty = true;
+                                    } else if should_index_path(removed) {
+                                        self.cache.remove_file_lazy(&root, removed);
+                                        model_dirty = true;
+                                    }
                                 }
                             }
                         }
@@ -4585,24 +4653,37 @@ public interface RemoteClient {
         assert!(manifest.contains("org.springframework.boot.autoconfigure.AutoConfiguration.imports"));
         assert!(manifest.contains("spring-configuration-metadata.json"));
 
+        // Saving metadata JSON must NOT pollute model.files as YAML and must normalize relaxed `prop#` keys.
         let meta_path = "/spring-demo/src/main/resources/META-INF/spring-configuration-metadata.json";
-        let meta_src = r#"{"properties":[{"name":"app.custom.timeout","type":"java.lang.Integer","description":"Custom timeout"}]}"#;
+        let meta_src = r#"{
+            "groups":[{"name":"app.custom"}],
+            "properties":[{"name":"app.customTimeout","type":"java.lang.Integer","description":"Custom timeout"}]
+        }"#;
+        mock.add_file(meta_path, meta_src);
+        plugin.handle_events(&[Event::FileSaved(meta_path.into())], &inv);
+        assert!(
+            !plugin
+                .cache
+                .projects
+                .get("/spring-demo")
+                .is_some_and(|m| m.files.contains_key(meta_path))
+        );
         let meta_edges = plugin.index(&IndexDoc {
             path: meta_path.into(),
             text: meta_src.into(),
             symbols: vec![],
         });
-        assert!(meta_edges.definitions.iter().any(|d| d.key == "prop#app.custom.timeout"));
+        assert!(meta_edges.definitions.iter().any(|d| d.key == "prop#app.customtimeout"));
         assert!(
             plugin
                 .cache
                 .projects
                 .get("/spring-demo")
-                .is_some_and(|m| m.custom_metadata.iter().any(|p| p.name == "app.custom.timeout"))
+                .is_some_and(|m| m.custom_metadata.iter().any(|p| p.name == "app.customTimeout"))
         );
 
         let imports_path = "/spring-demo/src/main/resources/META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports";
-        let imports_src = "# comment\ncom.example.demo.CustomAutoConfiguration\n";
+        let imports_src = "# comment\ncom.example.demo.CustomAutoConfiguration # inline comment\n";
         let imports_edges = plugin.index(&IndexDoc {
             path: imports_path.into(),
             text: imports_src.into(),
@@ -4610,13 +4691,57 @@ public interface RemoteClient {
         });
         assert!(imports_edges.references.iter().any(|r| r.key == "bean-def#CustomAutoConfiguration"));
 
+        // `@AutoConfiguration` classes emit bean-def anchors.
+        let autoconfig_edges = plugin.index(&IndexDoc {
+            path: "/spring-demo/src/main/java/com/example/demo/CustomAutoConfiguration.java".into(),
+            text: "package com.example.demo;\n@AutoConfiguration\npublic class CustomAutoConfiguration {}\n".into(),
+            symbols: vec![],
+        });
+        assert!(autoconfig_edges.definitions.iter().any(|d| d.key == "bean-def#CustomAutoConfiguration"));
+
+        // `spring.factories` supports `:` delimiter and exact cursor ranges across overlapping suffixes.
         let factories_path = "/spring-demo/src/main/resources/META-INF/spring.factories";
-        let factories_src = "org.springframework.boot.autoconfigure.EnableAutoConfiguration=\\\n  com.example.demo.LegacyAutoConfig\n";
+        let factories_src = "org.springframework.boot.autoconfigure.EnableAutoConfiguration:\\\n  com.example.BarBaz, com.example.Bar\n";
         let factories_edges = plugin.index(&IndexDoc {
             path: factories_path.into(),
             text: factories_src.into(),
             symbols: vec![],
         });
-        assert!(factories_edges.references.iter().any(|r| r.key == "bean-def#LegacyAutoConfig"));
+        let bar_ref = factories_edges.references.iter().find(|r| r.key == "bean-def#Bar").unwrap();
+        assert_eq!(bar_ref.range.start.line, 1);
+        assert_eq!(bar_ref.range.start.character, 22);
+
+        // Unhandled tabs (e.g. endpoints) do not get runtime badge, and numeric/long-tooltip config profiles stay valid.
+        plugin.runtime_instances.push(crate::runtime::RuntimeAppInstance {
+            id: "inst-1".into(),
+            source: "actuator".into(),
+            base_url: "http://127.0.0.1:8080/actuator".into(),
+            app_name: "demo".into(),
+            pid: Some(100),
+            server_port: Some(8080),
+            context_path: "/".into(),
+            active_profiles: vec![],
+            ready: true,
+            health_status: "UP".into(),
+            project_root: Some("/spring-demo".into()),
+            uptime_ms: Some(1000),
+            live_beans_json: None,
+            mappings_json: None,
+            env_json: None,
+            conditions_json: None,
+            metrics_json: None,
+            loggers_json: None,
+            health_json: None,
+        });
+        plugin.open_editor_tab("endpoints", json!({}), Some(&inv));
+        assert!(!mock.web_tabs().get(&("spring-tab".into(), "spring:endpoints".into())).unwrap().badge.is_some());
+
+        plugin.open_editor_tab("config", json!({}), Some(&inv));
+        plugin.active_profiles.insert("/spring-demo".into(), format!("0_{}", "x".repeat(200)));
+        plugin.sync_web_tab_badges(Some("/spring-demo"));
+        let web_tabs = mock.web_tabs();
+        let config_tab = web_tabs.get(&("spring-tab".into(), "spring:config".into())).unwrap();
+        assert!(config_tab.badge.is_some());
+        assert!(config_tab.badge_tooltip.as_deref().unwrap().len() <= 128);
     }
 }

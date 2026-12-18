@@ -580,6 +580,7 @@ pub struct SpringProjectModel {
     pub metadata_rev: u64,
     pub starters: ActiveStarters,
     pub custom_metadata: Vec<crate::boot_metadata::PropMeta>,
+    pub custom_metadata_files: BTreeMap<String, Vec<crate::boot_metadata::PropMeta>>,
     pub bean_edges: Vec<BeanGraphEdge>,
     pub cycles: Vec<Vec<String>>,
     pub(crate) caches: DerivedCaches,

@@ -178,6 +178,55 @@ impl ProjectCache {
         self.invalidate_file_path(root, path);
     }
 
+    fn rebuild_custom_metadata(model: &mut SpringProjectModel) {
+        let mut merged: BTreeMap<String, crate::boot_metadata::PropMeta> = BTreeMap::new();
+        for props in model.custom_metadata_files.values() {
+            for prop in props {
+                merged.insert(prop.name.clone(), prop.clone());
+            }
+        }
+        model.custom_metadata = merged.into_values().collect();
+        model.metadata_rev = model.metadata_rev.wrapping_add(1);
+    }
+
+    pub fn upsert_custom_metadata_file(
+        &mut self,
+        root: &str,
+        path: &str,
+        props: Vec<crate::boot_metadata::PropMeta>,
+    ) {
+        let model = self.get_or_init(root);
+        if props.is_empty() {
+            if model.custom_metadata_files.remove(path).is_some() {
+                Self::rebuild_custom_metadata(model);
+            }
+            return;
+        }
+        model.custom_metadata_files.insert(path.to_owned(), props);
+        Self::rebuild_custom_metadata(model);
+    }
+
+    pub fn remove_custom_metadata_file(&mut self, root: &str, path: &str) {
+        if let Some(model) = self.projects.get_mut(root) {
+            let mut removed = model.custom_metadata_files.remove(path).is_some();
+            if !removed {
+                let clean_root = root.trim_end_matches('/');
+                if let Some(rel) = path
+                    .strip_prefix(clean_root)
+                    .and_then(|s| s.strip_prefix('/'))
+                {
+                    removed = model.custom_metadata_files.remove(rel).is_some();
+                } else if !clean_root.is_empty() && !path.starts_with('/') {
+                    let abs = format!("{clean_root}/{path}");
+                    removed = model.custom_metadata_files.remove(&abs).is_some();
+                }
+            }
+            if removed {
+                Self::rebuild_custom_metadata(model);
+            }
+        }
+    }
+
     pub fn update_file(
         &mut self,
         root: &str,
@@ -266,12 +315,20 @@ pub fn is_spring_metadata_filename(path: &str) -> bool {
     )
 }
 
+pub fn is_spring_metadata_json_filename(path: &str) -> bool {
+    let base = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path);
+    matches!(
+        base,
+        "spring-configuration-metadata.json" | "additional-spring-configuration-metadata.json"
+    )
+}
+
 pub fn should_index_path(path: &str) -> bool {
     if is_ignored_build_path(path) {
         return false;
-    }
-    if is_spring_metadata_filename(path) {
-        return true;
     }
     let lower = path.to_ascii_lowercase();
     if lower.ends_with(".java") || lower.ends_with(".kt") || lower.ends_with(".kts") {
@@ -642,7 +699,7 @@ pub fn scan_project(
     {
         return;
     }
-    let custom_metadata = load_project_metadata(project);
+    let custom_metadata_files = load_project_metadata_files(project);
     let generation = project.generation().ok();
 
     let model = cache.get_or_init(&root);
@@ -665,14 +722,14 @@ pub fn scan_project(
         }
     }
     model.starters = starters;
-    model.custom_metadata = custom_metadata;
+    model.custom_metadata_files = custom_metadata_files;
+    ProjectCache::rebuild_custom_metadata(model);
     model.scanned = true;
     model.config_bootstrapped = true;
     model.scan_partial = scan_partial || truncated;
     model.last_generation = generation;
     model.graph_dirty = true;
     model.config_rev = model.config_rev.wrapping_add(1);
-    model.metadata_rev = model.metadata_rev.wrapping_add(1);
 
     if let Some(t) = &task {
         t.report(total, Some(total), Some("Spring index ready"));
@@ -834,21 +891,19 @@ fn apply_build_text_heuristics(s: &mut ActiveStarters, text: &str) {
     }
 }
 
-fn load_project_metadata(project: &Project) -> Vec<PropMeta> {
-    let mut out = Vec::new();
-    let mut seen_names = HashSet::new();
+fn load_project_metadata_files(project: &Project) -> BTreeMap<String, Vec<PropMeta>> {
+    let mut by_file = BTreeMap::new();
     for f in find_metadata_files(project, 32) {
         if let Ok(text) = project.read_file(&f)
             && text.len() <= MAX_METADATA_FILE_BYTES
         {
-            for item in parse_metadata_json(&text) {
-                if seen_names.insert(item.name.clone()) {
-                    out.push(item);
-                }
+            let props = parse_metadata_json(&text);
+            if !props.is_empty() {
+                by_file.insert(f, props);
             }
         }
     }
-    out
+    by_file
 }
 
 pub fn bean_matches_profile(bean: &BeanDef, active_profile: Option<&str>) -> bool {
@@ -1131,13 +1186,30 @@ pub fn compute_bean_graph(
 /// Deliberately omits Java `@Value` <-> config edges already handled by OpenIDEA's built-in JDT configuration bridge,
 /// and gates Java Spring Event / Java property-key markers by `HostFeatureGates` to avoid duplicating
 /// native IDE features introduced in OpenIDEA v0.1.60 (API 1.23).
+fn clamp_document_edges(edges: &mut Edges) {
+    edges
+        .definitions
+        .retain(|a| !a.key.is_empty() && a.key.len() <= 1024);
+    edges
+        .references
+        .retain(|a| !a.key.is_empty() && a.key.len() <= 1024);
+    edges
+        .markers
+        .retain(|a| !a.key.is_empty() && a.key.len() <= 1024);
+    edges.definitions.truncate(4096);
+    let max_refs = 4096usize.saturating_sub(edges.definitions.len());
+    edges.references.truncate(max_refs);
+    edges.markers.truncate(4096);
+    edges.aliases.truncate(256);
+}
+
 pub fn build_document_index_edges(
     doc: &IndexDoc,
     root: &str,
     cache: &mut ProjectCache,
     gates: crate::model::HostFeatureGates,
 ) -> Edges {
-    if !should_index_path(&doc.path) {
+    if !is_spring_metadata_filename(&doc.path) && !should_index_path(&doc.path) {
         return Edges::default();
     }
     let base_name = doc.path.rsplit(['/', '\\']).next().unwrap_or(&doc.path);
@@ -1146,42 +1218,46 @@ pub fn build_document_index_edges(
         "spring-configuration-metadata.json" | "additional-spring-configuration-metadata.json"
     ) {
         let parsed = crate::boot_metadata::parse_metadata_json(&doc.text);
+        cache.upsert_custom_metadata_file(root, &doc.path, parsed.clone());
         let mut edges = Edges::default();
         if !parsed.is_empty() {
-            let model = cache.get_or_init(root);
-            let mut merged: BTreeMap<String, crate::boot_metadata::PropMeta> = model
-                .custom_metadata
-                .drain(..)
-                .map(|m| (m.name.clone(), m))
-                .collect();
-            for prop in &parsed {
-                merged.insert(prop.name.clone(), prop.clone());
-            }
-            model.custom_metadata = merged.into_values().collect();
-            model.metadata_rev = model.metadata_rev.wrapping_add(1);
-
+            let lines: Vec<&str> = doc.text.lines().collect();
+            let props_start = lines
+                .iter()
+                .position(|l| l.contains("\"properties\""))
+                .unwrap_or(0);
+            let mut cursor_line = props_start;
             for prop in &parsed {
                 let needle = format!("\"{}\"", prop.name);
-                if let Some((line_idx, line_str)) = doc
-                    .text
-                    .lines()
-                    .enumerate()
-                    .find(|(_, l)| l.contains(&needle))
-                {
-                    if let Some(byte_col) = line_str.find(&needle) {
-                        let start_utf16 = line_str[..byte_col + 1].encode_utf16().count() as u32;
-                        let end_utf16 = start_utf16 + prop.name.encode_utf16().count() as u32;
-                        edges.definitions.push(Anchor {
-                            key: format!("prop#{}", prop.name),
-                            range: Range::new(
-                                Position::new(line_idx as u32, start_utf16),
-                                Position::new(line_idx as u32, end_utf16),
-                            ),
-                        });
+                let mut matched = None;
+                for idx in (cursor_line..lines.len()).chain(props_start..cursor_line) {
+                    let line_str = lines[idx];
+                    if let Some(name_pos) = line_str.find("\"name\"") {
+                        let rest = &line_str[name_pos + "\"name\"".len()..];
+                        if rest.trim_start().starts_with(':')
+                            && let Some(rel_col) = rest.find(&needle)
+                        {
+                            let byte_col = name_pos + "\"name\"".len() + rel_col;
+                            matched = Some((idx, line_str, byte_col));
+                            cursor_line = idx;
+                            break;
+                        }
                     }
+                }
+                if let Some((line_idx, line_str, byte_col)) = matched {
+                    let start_utf16 = line_str[..byte_col + 1].encode_utf16().count() as u32;
+                    let end_utf16 = start_utf16 + prop.name.encode_utf16().count() as u32;
+                    edges.definitions.push(Anchor {
+                        key: format!("prop#{}", normalize_relaxed_key(&prop.name)),
+                        range: Range::new(
+                            Position::new(line_idx as u32, start_utf16),
+                            Position::new(line_idx as u32, end_utf16),
+                        ),
+                    });
                 }
             }
         }
+        clamp_document_edges(&mut edges);
         return edges;
     }
     if matches!(
@@ -1197,23 +1273,34 @@ pub fn build_document_index_edges(
                 in_value_continuation = false;
                 continue;
             }
-            let rhs = if is_factories {
-                if let Some((_, right)) = raw_line.split_once('=') {
-                    in_value_continuation = raw_line.trim_end().ends_with('\\');
-                    right
+            let effective_line = if is_factories {
+                raw_line
+            } else {
+                raw_line.split('#').next().unwrap_or("")
+            };
+            let (rhs, rhs_offset) = if is_factories {
+                if let Some(delim_idx) = effective_line.find(['=', ':']) {
+                    in_value_continuation = effective_line.trim_end().ends_with('\\');
+                    let off = delim_idx + 1;
+                    (&effective_line[off..], off)
                 } else if in_value_continuation {
-                    in_value_continuation = raw_line.trim_end().ends_with('\\');
-                    raw_line
+                    in_value_continuation = effective_line.trim_end().ends_with('\\');
+                    (effective_line, 0usize)
                 } else {
                     continue;
                 }
             } else {
-                raw_line
+                (effective_line, 0usize)
             };
             let rhs_clean = rhs.trim_end().trim_end_matches('\\');
+            let mut cursor = rhs_offset;
             for part in rhs_clean.split(',') {
                 let fqn = part.trim();
+                let next_comma = effective_line[cursor..]
+                    .find(',')
+                    .map_or(effective_line.len(), |i| cursor + i + 1);
                 if fqn.is_empty() || !fqn.contains('.') {
+                    cursor = next_comma;
                     continue;
                 }
                 let simple = fqn.rsplit('.').next().unwrap_or(fqn);
@@ -1223,10 +1310,12 @@ pub fn build_document_index_edges(
                         .next()
                         .is_some_and(|c| c.is_ascii_uppercase())
                 {
+                    cursor = next_comma;
                     continue;
                 }
-                if let Some(byte_col) = raw_line.find(fqn) {
-                    let start_utf16 = raw_line[..byte_col].encode_utf16().count() as u32;
+                if let Some(rel_col) = effective_line[cursor..].find(fqn) {
+                    let byte_col = cursor + rel_col;
+                    let start_utf16 = effective_line[..byte_col].encode_utf16().count() as u32;
                     let end_utf16 = start_utf16 + fqn.encode_utf16().count() as u32;
                     edges.references.push(Anchor {
                         key: format!("bean-def#{simple}"),
@@ -1235,9 +1324,13 @@ pub fn build_document_index_edges(
                             Position::new(line_idx as u32, end_utf16),
                         ),
                     });
+                    cursor = (byte_col + fqn.len()).max(next_comma);
+                } else {
+                    cursor = next_comma;
                 }
             }
         }
+        clamp_document_edges(&mut edges);
         return edges;
     }
     let lang = detect_language_from_path(&doc.path);
@@ -1394,12 +1487,7 @@ pub fn build_document_index_edges(
         }
     }
 
-    // Enforce WIT DocumentIndexer edge bounds (max 4,096 each, 256 aliases)
-    edges.definitions.truncate(4096);
-    edges.references.truncate(4096);
-    edges.markers.truncate(4096);
-    edges.aliases.truncate(256);
-
+    clamp_document_edges(&mut edges);
     edges
 }
 

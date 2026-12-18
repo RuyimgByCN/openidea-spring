@@ -76,6 +76,7 @@ fn is_spring_annotation_name(seg: &str) -> bool {
             | "Controller"
             | "RestController"
             | "Configuration"
+            | "AutoConfiguration"
             | "ConfigurationProperties"
             | "EnableConfigurationProperties"
             | "Bean"
@@ -1272,7 +1273,7 @@ fn detect_stereotype(anns: &[ParsedAnnotation]) -> Option<BeanStereotype> {
     if has_ann(anns, "Repository") {
         return Some(BeanStereotype::Repository);
     }
-    if has_ann(anns, "Configuration") {
+    if has_ann(anns, "Configuration") || has_ann(anns, "AutoConfiguration") {
         return Some(BeanStereotype::Configuration);
     }
     if has_ann(anns, "ConfigurationProperties") {
@@ -1314,7 +1315,7 @@ fn extract_scope(anns: &[ParsedAnnotation]) -> String {
 }
 
 fn extract_proxy_bean_methods(anns: &[ParsedAnnotation]) -> bool {
-    if let Some(cfg) = find_ann(anns, "Configuration")
+    if let Some(cfg) = find_ann(anns, "Configuration").or_else(|| find_ann(anns, "AutoConfiguration"))
         && (cfg.raw_args.contains("proxyBeanMethods = false")
             || cfg.raw_args.contains("proxyBeanMethods=false"))
     {
