@@ -130,6 +130,12 @@ schema = "settings.schema.json"
 
 [[contributes.documentIndexers]]
 extensions = ["java", "kt", "xml", "yml", "yaml", "properties"]
+filenames = [
+  "spring.factories",
+  "org.springframework.boot.autoconfigure.AutoConfiguration.imports",
+  "spring-configuration-metadata.json",
+  "additional-spring-configuration-metadata.json",
+]
 
 # Emits ONLY WebFlux functional routes & Spring 6 @HttpExchange HTTP interfaces
 # so OpenIDEA's built-in Spring MVC route index is never duplicated.

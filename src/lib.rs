@@ -4578,5 +4578,45 @@ public interface RemoteClient {
                 .iter()
                 .all(|(r, p)| r == "/spring-demo" && p.is_none())
         );
+
+        // API 1.24 documentIndexers.filenames indexes Spring metadata and auto-configuration files.
+        let manifest = include_str!("../plugin.toml");
+        assert!(manifest.contains("spring.factories"));
+        assert!(manifest.contains("org.springframework.boot.autoconfigure.AutoConfiguration.imports"));
+        assert!(manifest.contains("spring-configuration-metadata.json"));
+
+        let meta_path = "/spring-demo/src/main/resources/META-INF/spring-configuration-metadata.json";
+        let meta_src = r#"{"properties":[{"name":"app.custom.timeout","type":"java.lang.Integer","description":"Custom timeout"}]}"#;
+        let meta_edges = plugin.index(&IndexDoc {
+            path: meta_path.into(),
+            text: meta_src.into(),
+            symbols: vec![],
+        });
+        assert!(meta_edges.definitions.iter().any(|d| d.key == "prop#app.custom.timeout"));
+        assert!(
+            plugin
+                .cache
+                .projects
+                .get("/spring-demo")
+                .is_some_and(|m| m.custom_metadata.iter().any(|p| p.name == "app.custom.timeout"))
+        );
+
+        let imports_path = "/spring-demo/src/main/resources/META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports";
+        let imports_src = "# comment\ncom.example.demo.CustomAutoConfiguration\n";
+        let imports_edges = plugin.index(&IndexDoc {
+            path: imports_path.into(),
+            text: imports_src.into(),
+            symbols: vec![],
+        });
+        assert!(imports_edges.references.iter().any(|r| r.key == "bean-def#CustomAutoConfiguration"));
+
+        let factories_path = "/spring-demo/src/main/resources/META-INF/spring.factories";
+        let factories_src = "org.springframework.boot.autoconfigure.EnableAutoConfiguration=\\\n  com.example.demo.LegacyAutoConfig\n";
+        let factories_edges = plugin.index(&IndexDoc {
+            path: factories_path.into(),
+            text: factories_src.into(),
+            symbols: vec![],
+        });
+        assert!(factories_edges.references.iter().any(|r| r.key == "bean-def#LegacyAutoConfig"));
     }
 }

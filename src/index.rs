@@ -8,7 +8,7 @@ use crate::parser_java::parse_jvm_source;
 use crate::parser_xml::{is_non_spring_xml_path, parse_spring_xml};
 use crate::text_util::{normalize_relaxed_key, path_within_root, profile_expression_matches};
 use openidea_plugin::indexing::{Alias, Anchor, Document as IndexDoc, Edges};
-use openidea_plugin::{DependencyNode, Project, TextQuery, host};
+use openidea_plugin::{DependencyNode, Position, Project, Range, TextQuery, host};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -252,9 +252,26 @@ impl ProjectCache {
     }
 }
 
+pub fn is_spring_metadata_filename(path: &str) -> bool {
+    let base = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path);
+    matches!(
+        base,
+        "spring.factories"
+            | "org.springframework.boot.autoconfigure.AutoConfiguration.imports"
+            | "spring-configuration-metadata.json"
+            | "additional-spring-configuration-metadata.json"
+    )
+}
+
 pub fn should_index_path(path: &str) -> bool {
     if is_ignored_build_path(path) {
         return false;
+    }
+    if is_spring_metadata_filename(path) {
+        return true;
     }
     let lower = path.to_ascii_lowercase();
     if lower.ends_with(".java") || lower.ends_with(".kt") || lower.ends_with(".kts") {
@@ -1122,6 +1139,106 @@ pub fn build_document_index_edges(
 ) -> Edges {
     if !should_index_path(&doc.path) {
         return Edges::default();
+    }
+    let base_name = doc.path.rsplit(['/', '\\']).next().unwrap_or(&doc.path);
+    if matches!(
+        base_name,
+        "spring-configuration-metadata.json" | "additional-spring-configuration-metadata.json"
+    ) {
+        let parsed = crate::boot_metadata::parse_metadata_json(&doc.text);
+        let mut edges = Edges::default();
+        if !parsed.is_empty() {
+            let model = cache.get_or_init(root);
+            let mut merged: BTreeMap<String, crate::boot_metadata::PropMeta> = model
+                .custom_metadata
+                .drain(..)
+                .map(|m| (m.name.clone(), m))
+                .collect();
+            for prop in &parsed {
+                merged.insert(prop.name.clone(), prop.clone());
+            }
+            model.custom_metadata = merged.into_values().collect();
+            model.metadata_rev = model.metadata_rev.wrapping_add(1);
+
+            for prop in &parsed {
+                let needle = format!("\"{}\"", prop.name);
+                if let Some((line_idx, line_str)) = doc
+                    .text
+                    .lines()
+                    .enumerate()
+                    .find(|(_, l)| l.contains(&needle))
+                {
+                    if let Some(byte_col) = line_str.find(&needle) {
+                        let start_utf16 = line_str[..byte_col + 1].encode_utf16().count() as u32;
+                        let end_utf16 = start_utf16 + prop.name.encode_utf16().count() as u32;
+                        edges.definitions.push(Anchor {
+                            key: format!("prop#{}", prop.name),
+                            range: Range::new(
+                                Position::new(line_idx as u32, start_utf16),
+                                Position::new(line_idx as u32, end_utf16),
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        return edges;
+    }
+    if matches!(
+        base_name,
+        "spring.factories" | "org.springframework.boot.autoconfigure.AutoConfiguration.imports"
+    ) {
+        let mut edges = Edges::default();
+        let is_factories = base_name == "spring.factories";
+        let mut in_value_continuation = false;
+        for (line_idx, raw_line) in doc.text.lines().enumerate() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
+                in_value_continuation = false;
+                continue;
+            }
+            let rhs = if is_factories {
+                if let Some((_, right)) = raw_line.split_once('=') {
+                    in_value_continuation = raw_line.trim_end().ends_with('\\');
+                    right
+                } else if in_value_continuation {
+                    in_value_continuation = raw_line.trim_end().ends_with('\\');
+                    raw_line
+                } else {
+                    continue;
+                }
+            } else {
+                raw_line
+            };
+            let rhs_clean = rhs.trim_end().trim_end_matches('\\');
+            for part in rhs_clean.split(',') {
+                let fqn = part.trim();
+                if fqn.is_empty() || !fqn.contains('.') {
+                    continue;
+                }
+                let simple = fqn.rsplit('.').next().unwrap_or(fqn);
+                if simple.is_empty()
+                    || !simple
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_uppercase())
+                {
+                    continue;
+                }
+                if let Some(byte_col) = raw_line.find(fqn) {
+                    let start_utf16 = raw_line[..byte_col].encode_utf16().count() as u32;
+                    let end_utf16 = start_utf16 + fqn.encode_utf16().count() as u32;
+                    edges.references.push(Anchor {
+                        key: format!("bean-def#{simple}"),
+                        range: Range::new(
+                            Position::new(line_idx as u32, start_utf16),
+                            Position::new(line_idx as u32, end_utf16),
+                        ),
+                    });
+                }
+            }
+        }
+        return edges;
     }
     let lang = detect_language_from_path(&doc.path);
     let hash = content_hash(&doc.text);
