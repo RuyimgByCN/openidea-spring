@@ -297,6 +297,118 @@ impl SpringPlugin {
         }
     }
 
+    fn refresh_open_line_markers(&self, ctx: Option<&Invocation<'_>>, root: Option<&str>) {
+        if let Some(proj) = ctx.and_then(|c| c.project()) {
+            let _ = proj.refresh_line_markers(None);
+            return;
+        }
+        if let Ok(projects) = host::projects() {
+            let target = root.and_then(|r| {
+                projects
+                    .iter()
+                    .find(|p| p.root().ok().as_deref() == Some(r))
+            });
+            if let Some(proj) = target.or_else(|| projects.first()) {
+                let _ = proj.refresh_line_markers(None);
+            }
+        }
+    }
+
+    fn sync_web_tab_badges(&self, root: Option<&str>) {
+        if self.open_web_tabs.is_empty() {
+            return;
+        }
+        let active = self.active_profile_for_root(root);
+        for key in &self.open_web_tabs {
+            match key.as_str() {
+                "spring:runtime" => {
+                    if !self.runtime_instances.is_empty() {
+                        let count = self.runtime_instances.len().to_string();
+                        let tooltip = format!("{} live instance(s)", self.runtime_instances.len());
+                        let _ = host::set_web_tab_badge(
+                            "spring-tab",
+                            key,
+                            TabBadge::Success,
+                            Some(&count),
+                            Some(&tooltip),
+                        );
+                    } else {
+                        let _ = host::set_web_tab_badge(
+                            "spring-tab",
+                            key,
+                            TabBadge::None,
+                            None,
+                            None,
+                        );
+                    }
+                }
+                "spring:config" => {
+                    if let Some(profile) = active.as_deref().filter(|s| !s.is_empty()) {
+                        let short: String = profile.chars().take(4).collect();
+                        let tooltip = format!("Active profile: {profile}");
+                        let _ = host::set_web_tab_badge(
+                            "spring-tab",
+                            key,
+                            TabBadge::Accent,
+                            Some(&short),
+                            Some(&tooltip),
+                        );
+                    } else {
+                        let _ = host::set_web_tab_badge(
+                            "spring-tab",
+                            key,
+                            TabBadge::None,
+                            None,
+                            None,
+                        );
+                    }
+                }
+                "spring:beans" => {
+                    let issues = root
+                        .and_then(|r| self.cache.projects.get(r))
+                        .map(|model| {
+                            let bidx = BeanLookupIndex::build(model, active.as_deref());
+                            let mut count = model.cycles.len();
+                            if bidx.has_beans() {
+                                for inj in model.files.values().flat_map(|f| f.injections.iter()) {
+                                    let (status, _) = bidx.resolve(inj);
+                                    if matches!(status, crate::model::WiringStatus::Ambiguous)
+                                        || (matches!(status, crate::model::WiringStatus::Missing)
+                                            && model.scanned
+                                            && !model.scan_partial)
+                                    {
+                                        count += 1;
+                                    }
+                                }
+                            }
+                            count
+                        })
+                        .unwrap_or(0);
+                    if issues > 0 {
+                        let count = issues.to_string();
+                        let tooltip = format!("{issues} bean wiring issue(s)");
+                        let _ = host::set_web_tab_badge(
+                            "spring-tab",
+                            key,
+                            TabBadge::Warning,
+                            Some(&count),
+                            Some(&tooltip),
+                        );
+                    } else {
+                        let _ = host::set_web_tab_badge(
+                            "spring-tab",
+                            key,
+                            TabBadge::None,
+                            None,
+                            None,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn update_status_bar(&self, root: Option<&str>) {
         let zh = is_zh();
         let active = self.active_profile_for_root(root);
@@ -305,6 +417,7 @@ impl SpringPlugin {
             .filter(|s| !s.is_empty())
             .map(|s| s.chars().take(4).collect::<String>());
         let _ = host::set_view_badge("spring", badge.as_deref());
+        self.sync_web_tab_badges(root);
         let label = active.as_deref().unwrap_or("default");
         let item = StatusItem {
             text: String::new(),
@@ -500,6 +613,7 @@ impl SpringPlugin {
         let range = parse_port_range(host::setting_string("agentPortRange").as_deref());
         let urls = self.all_actuator_urls();
         self.runtime_instances = probe_runtime_instances(root, range, &urls);
+        self.sync_web_tab_badges(root);
     }
 
     fn set_profile(&mut self, root: Option<String>, profile: Option<String>) -> Value {
@@ -519,12 +633,14 @@ impl SpringPlugin {
                 model.ensure_bean_graph(eff_prof.as_deref());
             }
             self.update_status_bar(Some(&r));
-            if let Some(project) = host::projects().ok().and_then(|l| l.into_iter().find(|p| p.root().ok().as_deref() == Some(r.as_str())))
-                && let Ok(editors) = host::open_editors()
-                && let Some(ed) = editors.into_iter().find(|e| e.active)
-                && let Ok(text) = project.read_file(&ed.path)
-            {
-                self.sync_profile_decorations(&ed.path, &ed.language, &text);
+            if let Some(project) = host::projects().ok().and_then(|l| l.into_iter().find(|p| p.root().ok().as_deref() == Some(r.as_str()))) {
+                if let Ok(editors) = host::open_editors()
+                    && let Some(ed) = editors.into_iter().find(|e| e.active)
+                    && let Ok(text) = project.read_file(&ed.path)
+                {
+                    self.sync_profile_decorations(&ed.path, &ed.language, &text);
+                }
+                let _ = project.refresh_line_markers(None);
             }
         }
         host::refresh_view("spring-services");
@@ -776,6 +892,7 @@ impl SpringPlugin {
         }
         let _ = host::open_web_tab(&wt);
         let cur = self.current_root();
+        self.sync_web_tab_badges(cur.as_deref());
         let snapshot = self.build_snapshot_json(cur.as_deref());
         let _ = host::post_tab_message(
             "spring-tab",
@@ -2256,12 +2373,14 @@ impl Plugin for SpringPlugin {
             self.sync_console_rules();
             let root = self.current_root();
             self.update_status_bar(root.as_deref());
+            self.refresh_open_line_markers(Some(ctx), root.as_deref());
             if self.webview_ready || !self.open_web_tabs.is_empty() {
                 self.push_snapshot_to_webview(root.as_deref());
             }
         } else if model_dirty {
             let root = self.current_root();
             self.update_status_bar(root.as_deref());
+            self.refresh_open_line_markers(Some(ctx), root.as_deref());
             host::refresh_view("spring-services");
             let is_scanned = root
                 .as_deref()
@@ -2327,6 +2446,7 @@ impl Plugin for SpringPlugin {
             "refresh-index" => {
                 let root = self.ensure_active_scanned(Some(ctx), true, true);
                 self.update_status_bar(root.as_deref());
+                self.refresh_open_line_markers(Some(ctx), root.as_deref());
                 host::refresh_view("spring-services");
                 self.push_snapshot_to_webview(root.as_deref());
                 let (beans, endpoints) = root
@@ -4389,5 +4509,74 @@ public interface RemoteClient {
             )
             .unwrap();
         assert!(!modern.open_web_tabs.contains("spring:beans"));
+    }
+
+    #[test]
+    fn api_124_refreshes_line_markers_and_sets_web_tab_pill_badges() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+            "events",
+        ]);
+        mock.set_project_root(Some("/spring-demo"));
+        let mut plugin = SpringPlugin::default();
+        plugin.activate(&mock.context("ruyimg.spring")).unwrap();
+        let inv = mock.invocation();
+
+        // Profile switch + refresh-index + build-synced trigger line marker refreshes.
+        plugin.run_command("open-in-tab", &inv, Some("config")).unwrap();
+        plugin.run_command("open-in-tab", &inv, Some("runtime")).unwrap();
+        plugin.run_command("switch-profile", &inv, Some("prod-east")).unwrap();
+        assert_eq!(
+            mock.web_tab_badge_texts()
+                .get(&("spring-tab".to_owned(), "spring:config".to_owned()))
+                .map(String::as_str),
+            Some("prod")
+        );
+
+        plugin.runtime_instances.push(RuntimeAppInstance {
+            id: "inst-1".into(),
+            source: "actuator".into(),
+            base_url: "http://localhost:8080/actuator".into(),
+            app_name: "demo-app".into(),
+            pid: None,
+            server_port: Some(8080),
+            context_path: String::new(),
+            active_profiles: vec!["prod-east".into()],
+            ready: true,
+            health_status: "UP".into(),
+            project_root: Some("/spring-demo".into()),
+            uptime_ms: None,
+            live_beans_json: None,
+            mappings_json: None,
+            env_json: None,
+            conditions_json: None,
+            metrics_json: None,
+            loggers_json: None,
+            health_json: None,
+        });
+        plugin.update_status_bar(Some("/spring-demo"));
+        assert_eq!(
+            mock.web_tab_badge_texts()
+                .get(&("spring-tab".to_owned(), "spring:runtime".to_owned()))
+                .map(String::as_str),
+            Some("1")
+        );
+
+        plugin.run_command("refresh-index", &inv, None).unwrap();
+        plugin.handle_events(
+            &[Event::Other {
+                kind: "build-synced".into(),
+                data: r#"{"tool":"maven","ok":true}"#.into(),
+            }],
+            &inv,
+        );
+        assert!(mock.line_marker_refreshes().len() >= 3);
+        assert!(
+            mock.line_marker_refreshes()
+                .iter()
+                .all(|(r, p)| r == "/spring-demo" && p.is_none())
+        );
     }
 }

@@ -11,7 +11,7 @@ change-notes-file = "CHANGELOG.md"
 categories = ["frameworks", "tools"]
 icon = "icons/spring.svg"
 icon-dark = "icons/spring_dark.svg"
-engines.openidea = "^1.23"
+engines.openidea = "^1.24"
 wasm = "dist/plugin.wasm"
 activation = [
   "on-view:spring",
@@ -472,12 +472,12 @@ command = "open-runtime"
 [[contributes.menus]]
 menu = "runConsole.toolbar"
 command = "open-runtime-browser"
-when = "runKind == 'java' || runKind == 'kotlin'"
+when = "runConfigKind == java || runConfigKind == kotlin"
 
 [[contributes.menus]]
 menu = "runConsole.toolbar"
 command = "toggle-console-highlight"
-when = "runKind == 'java' || runKind == 'kotlin'"
+when = "runConfigKind == java || runConfigKind == kotlin"
 
 # --- Keymaps ---
 
