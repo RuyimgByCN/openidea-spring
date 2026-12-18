@@ -1,3 +1,9 @@
+## 0.4.1 (OpenIDEA v0.1.60 / API 1.23)
+
+- Updated `BeansTab` layout to full-height flex so **Dependency Graph** mode expands to fill the entire viewport height.
+- Added draggable vertical and horizontal splitters in **Split** mode (with double-click reset to default ratios and vertical stacking on narrow screens).
+- Improved dependency graph interaction with `setPointerCapture` panning, bubble-safe node/toolbar controls, and mouse-wheel zoom.
+
 ## 0.4.0 (OpenIDEA v0.1.60 / API 1.23)
 
 - Upgraded to OpenIDEA `v0.1.60` (`engines.openidea = "^1.23"`) with version-gated Java feature deduplication (`HostFeatureGates`) so Java property navigation and bean markers automatically yield on `>= 1.23` while remaining active on older hosts.
