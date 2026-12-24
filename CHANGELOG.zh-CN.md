@@ -1,3 +1,11 @@
+## 0.5.0（适配 OpenIDEA API 1.26）
+
+- 升级至 OpenIDEA API 1.26（`engines.openidea = "^1.26"`）。
+- 新增 `hover-append` 悬停附加卡片，直接在语言服务悬停提示中展示 Spring Bean、`@Value` 与 `@Profile` 摘要。
+- 新增多候选 `inline-completion` 行内幽灵补全，支持 Spring Data JPA 派生查询方法与 Spring Boot 配置文件。
+- 将未激活 `@Profile` 编辑器装饰升级为自适应主题斜体样式（`set_font_decorations`）。
+- 引入 `call_budget` 与 `begin_detached_task` 优化后台项目索引响应性能。
+
 ## 0.4.2（适配 OpenIDEA v0.1.61 / API 1.24）
 
 - 基于 OpenIDEA `v0.1.61`（`engines.openidea = "^1.24"`）构建。

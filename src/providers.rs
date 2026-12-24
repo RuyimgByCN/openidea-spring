@@ -6,8 +6,8 @@ use crate::parser_config::{config_entry_at, properties_to_yaml, yaml_to_properti
 use crate::parser_java::convert_field_injection_to_constructor_at;
 use crate::text_util::{LineIndex, normalize_relaxed_key, position_contains, word_at};
 use openidea_plugin::providers::{
-    CodeAction, CompletionItem, CompletionKind, CompletionList, Document, LineMarker,
-    ResolvableCompletionItem, ResolvableCompletionList,
+    CodeAction, CompletionItem, CompletionKind, CompletionList, Document, InlineSuggestion,
+    LineMarker, ResolvableCompletionItem, ResolvableCompletionList,
 };
 use openidea_plugin::{ContentTab, Error, Location, PickItem, Position, Range, TextEdit, host};
 use std::collections::BTreeSet;
@@ -247,6 +247,197 @@ pub fn completion(
                             })
                             .collect();
                     }
+            }
+        }
+    }
+
+    Vec::new()
+}
+
+/// Multi-variant inline ghost text (API 1.26 `Providers::inline_completions`).
+/// Provides ranked suggestions (up to 8) for Spring Data JPA derived query methods
+/// and Spring Boot `application.yml` / `application.properties` keys & values.
+pub fn inline_completions(
+    cache: &mut ProjectCache,
+    doc: &Document,
+    at: Position,
+    active_profile: Option<&str>,
+) -> Vec<InlineSuggestion> {
+    let Some(model) = cache.model_for_doc(&doc.path, &doc.language, &doc.text, active_profile) else {
+        return Vec::new();
+    };
+    let line_idx = LineIndex::new(&doc.text);
+    let ls = line_idx.line_start_byte(at.line);
+    let le = line_idx.line_end_byte(&doc.text, at.line);
+    let cursor_byte = line_idx.pos_to_byte(&doc.text, at).min(le);
+    let before_cursor = &doc.text[ls..cursor_byte];
+    let after_cursor = &doc.text[cursor_byte..le];
+
+    if !after_cursor.trim().is_empty() {
+        return Vec::new();
+    }
+
+    // 1. Spring Boot YAML / Properties ghost text
+    if matches!(doc.language.as_str(), "yaml" | "yml" | "properties") {
+        let meta_idx = model.metadata_index();
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+
+        // Value ghost text after `:` or `=`
+        if let Some((left, right)) = before_cursor
+            .split_once(':')
+            .or_else(|| before_cursor.split_once('='))
+        {
+            let right_trimmed = right.trim_start();
+            let full_key = resolve_yaml_line_key(&doc.text, &line_idx, at.line, left.trim());
+            if let Some(meta) = meta_idx.get(&full_key) {
+                let mut values: Vec<&str> = meta.allowed_values.iter().map(String::as_str).collect();
+                if values.is_empty()
+                    && (meta.type_name.ends_with("Boolean") || meta.type_name == "boolean")
+                {
+                    values.extend(["true", "false"]);
+                }
+                if values.is_empty()
+                    && let Some(def) = meta.default_value.as_deref()
+                    && !def.is_empty()
+                    && !def.contains('\n')
+                {
+                    values.push(def);
+                }
+                let need_space = doc.language != "properties" && right.is_empty();
+                for val in values {
+                    if val
+                        .to_ascii_lowercase()
+                        .starts_with(&right_trimmed.to_ascii_lowercase())
+                        && val.len() > right_trimmed.len()
+                    {
+                        let suffix = format!(
+                            "{}{}",
+                            if need_space { " " } else { "" },
+                            &val[right_trimmed.len()..]
+                        );
+                        if seen.insert(suffix.clone()) {
+                            out.push(InlineSuggestion {
+                                insert_text: suffix,
+                                replace: None,
+                            });
+                            if out.len() >= 8 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            return out;
+        }
+
+        // Key ghost text (require >= 2 typed characters to avoid noisy suggestions)
+        let prefix = before_cursor.trim();
+        if prefix.len() < 2 {
+            return Vec::new();
+        }
+        let full_prefix = if doc.language == "properties" {
+            prefix.to_owned()
+        } else {
+            resolve_yaml_prefix_for_completion(&doc.text, &line_idx, at.line, before_cursor)
+        };
+        let mut matches = meta_idx.complete(&full_prefix, 24);
+        matches.sort_by(|a, b| a.deprecated.cmp(&b.deprecated).then_with(|| a.name.cmp(&b.name)));
+
+        for m in matches {
+            let Some(remaining) = m.name.strip_prefix(&full_prefix) else {
+                continue;
+            };
+            let default_hint = m
+                .default_value
+                .as_deref()
+                .filter(|d| !d.is_empty() && d.len() <= 32 && !d.contains('\n'));
+            let insert_text = if doc.language == "properties" {
+                match default_hint {
+                    Some(def) => format!("{remaining}={def}"),
+                    None => format!("{remaining}="),
+                }
+            } else if let Some((seg, _)) = remaining.split_once('.') {
+                format!("{seg}:")
+            } else {
+                match default_hint {
+                    Some(def) => format!("{remaining}: {def}"),
+                    None => format!("{remaining}: "),
+                }
+            };
+            if !insert_text.is_empty() && seen.insert(insert_text.clone()) {
+                out.push(InlineSuggestion {
+                    insert_text,
+                    replace: None,
+                });
+                if out.len() >= 8 {
+                    break;
+                }
+            }
+        }
+        return out;
+    }
+
+    // 2. Java / Kotlin Spring Data JPA Repository derived query ghost text
+    if matches!(doc.language.as_str(), "java" | "kotlin")
+        && let Some(facts) = model.files.get(&doc.path)
+    {
+        let ident_start = before_cursor
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let ident = &before_cursor[ident_start..];
+        let is_derived_prefix = ["findBy", "findAllBy", "countBy", "existsBy", "deleteBy"]
+            .iter()
+            .any(|p| ident.starts_with(p));
+        if !is_derived_prefix {
+            return Vec::new();
+        }
+        let has_return_type = !before_cursor[..ident_start].trim().is_empty();
+        let ident_start_col = before_cursor[..ident_start].encode_utf16().count() as u32;
+        let ident_range = Range::new(Position::new(at.line, ident_start_col), at);
+
+        for repo in &facts.repositories {
+            if at.line >= repo.line
+                && let Some(entity) = model
+                    .all_entities()
+                    .into_iter()
+                    .find(|e| e.name == repo.entity_type)
+            {
+                let mut candidates: Vec<(String, String)> = derived_method_completions(entity)
+                    .into_iter()
+                    .filter(|(label, _)| label.starts_with(ident) && label.len() > ident.len())
+                    .collect();
+                // Rank shorter, direct derived queries first (e.g. `findByEmail` before `findByEmailContainingIgnoreCase`)
+                candidates.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0)));
+
+                let mut out = Vec::new();
+                let mut seen = BTreeSet::new();
+                for (label, sig) in candidates {
+                    let suggestion = if has_return_type {
+                        if let Some(pos) = sig.find(&label) {
+                            let tail = format!("{};", &sig[pos + ident.len()..]);
+                            InlineSuggestion {
+                                insert_text: tail,
+                                replace: None,
+                            }
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        InlineSuggestion {
+                            insert_text: format!("{sig};"),
+                            replace: Some(ident_range),
+                        }
+                    };
+                    if seen.insert(suggestion.insert_text.clone()) {
+                        out.push(suggestion);
+                        if out.len() >= 8 {
+                            break;
+                        }
+                    }
+                }
+                return out;
             }
         }
     }

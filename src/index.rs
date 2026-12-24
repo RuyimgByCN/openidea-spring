@@ -21,6 +21,13 @@ const MAX_METADATA_FILE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PARSE_BYTES: usize = 1024 * 1024;
 const MAX_EMPTY_FILE_HASHES: usize = 20_000;
 const MAX_SCAN_DURATION_MS: u64 = 12_000;
+const CALL_BUDGET_MARGIN_MS: u32 = 350;
+
+pub(crate) fn is_call_budget_low() -> bool {
+    let budget = host::call_budget();
+    budget.interrupt_ms <= CALL_BUDGET_MARGIN_MS
+        || budget.answer_ms.is_some_and(|ms| ms <= CALL_BUDGET_MARGIN_MS)
+}
 
 fn bean_graph_signature_changed(old: Option<&FileFacts>, new: Option<&FileFacts>) -> bool {
     let old_beans = old.map_or(&[][..], |f| f.beans.as_slice());
@@ -507,6 +514,11 @@ pub fn scan_project(
     let Ok(root) = project.root() else {
         return;
     };
+    if is_call_budget_low() {
+        let model = cache.get_or_init(&root);
+        model.scan_partial = true;
+        return;
+    }
     let already_scanned = cache.projects.get(&root).is_some_and(|m| m.scanned);
     let task = if show_task || !already_scanned {
         Some(host::begin_task("Indexing Spring project…", true))
@@ -529,6 +541,11 @@ pub fn scan_project(
     {
         return;
     }
+    if is_call_budget_low() {
+        let model = cache.get_or_init(&root);
+        model.scan_partial = true;
+        return;
+    }
 
     let (xml_paths, xml_hit) = find_spring_xml_files(project, MAX_CONFIG_XML_PER_GLOB);
     truncated |= xml_hit;
@@ -541,6 +558,11 @@ pub fn scan_project(
     if let Some(t) = &task
         && t.is_cancelled()
     {
+        return;
+    }
+    if is_call_budget_low() {
+        let model = cache.get_or_init(&root);
+        model.scan_partial = true;
         return;
     }
 
@@ -657,7 +679,9 @@ pub fn scan_project(
                 model.graph_dirty = true;
                 return;
             }
-            if scan_started.elapsed() >= Duration::from_millis(MAX_SCAN_DURATION_MS) {
+            if scan_started.elapsed() >= Duration::from_millis(MAX_SCAN_DURATION_MS)
+                || is_call_budget_low()
+            {
                 scan_partial = true;
                 truncated = true;
                 break;
@@ -693,13 +717,40 @@ pub fn scan_project(
     {
         return;
     }
-    let starters = detect_starters(project);
-    if let Some(t) = &task
-        && t.is_cancelled()
-    {
-        return;
-    }
-    let custom_metadata_files = load_project_metadata_files(project);
+    let (starters, custom_metadata_files) = if scan_partial || is_call_budget_low() {
+        scan_partial = true;
+        truncated = true;
+        let existing_starters = cache
+            .projects
+            .get(&root)
+            .map(|m| m.starters.clone())
+            .unwrap_or_default();
+        let existing_meta = cache
+            .projects
+            .get(&root)
+            .map(|m| m.custom_metadata_files.clone())
+            .unwrap_or_default();
+        (existing_starters, existing_meta)
+    } else {
+        let starters = detect_starters(project);
+        if let Some(t) = &task
+            && t.is_cancelled()
+        {
+            return;
+        }
+        let custom_metadata_files = if is_call_budget_low() {
+            scan_partial = true;
+            truncated = true;
+            cache
+                .projects
+                .get(&root)
+                .map(|m| m.custom_metadata_files.clone())
+                .unwrap_or_default()
+        } else {
+            load_project_metadata_files(project)
+        };
+        (starters, custom_metadata_files)
+    };
     let generation = project.generation().ok();
 
     let model = cache.get_or_init(&root);

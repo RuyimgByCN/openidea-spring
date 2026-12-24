@@ -1,14 +1,15 @@
 use crate::data_jpa::parse_derived_query;
 use crate::endpoints::{join_context_path, resolve_base_url};
-use crate::index::{BeanLookupIndex, ProjectCache};
+use crate::index::{BeanLookupIndex, ProjectCache, bean_matches_profile};
 use crate::model::{EndpointKind, SpringProjectModel, WiringStatus};
 use crate::parser_config::config_entry_at;
 use crate::spel_cron::{parse_and_explain_cron, validate_spel};
-use crate::text_util::{normalize_relaxed_key, position_contains};
+use crate::text_util::{normalize_relaxed_key, position_contains, profile_expression_matches};
 use openidea_plugin::hover::{Document, Hover};
+use openidea_plugin::hover_append::HoverDocumentation;
 use openidea_plugin::inlay_hints::{InlayHint, InlayKind};
 use openidea_plugin::{Position, Range};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 #[derive(Clone, Copy, Debug)]
 pub struct InlayPrefs {
@@ -435,6 +436,198 @@ pub fn inlay_hints(
 
     let _ = SpringProjectModel::to_location;
     hints
+}
+
+fn contains_whole_token(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let pos = start + rel;
+        let end = pos + needle.len();
+        let left_ok = pos == 0 || !is_ident_byte(bytes[pos - 1]);
+        let right_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = pos + needle.len().max(1);
+    }
+    false
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn extract_placeholder_keys(text: &str) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut rest = text;
+    while let Some(idx) = rest.find("${") {
+        let after = &rest[idx + 2..];
+        let Some(end) = after.find('}') else {
+            break;
+        };
+        let inner = &after[..end];
+        let (key, default_val) = match inner.split_once(':') {
+            Some((k, d)) => (k.trim(), Some(d.trim().to_owned())),
+            None => (inner.trim(), None),
+        };
+        if !key.is_empty()
+            && key.len() <= 160
+            && key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            && seen.insert(key.to_owned())
+        {
+            out.push((key.to_owned(), default_val));
+        }
+        rest = &after[end + 1..];
+    }
+    out
+}
+
+fn extract_profile_expressions(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut rest = text;
+    while let Some(idx) = rest.find("@Profile") {
+        let after = rest[idx + "@Profile".len()..].trim_start();
+        let Some(after_paren) = after.strip_prefix('(') else {
+            rest = &rest[idx + "@Profile".len()..];
+            continue;
+        };
+        let Some(close) = after_paren.find(')') else {
+            break;
+        };
+        let args = &after_paren[..close];
+        let mut cursor = args;
+        while let Some(q1) = cursor.find('"') {
+            let after_q1 = &cursor[q1 + 1..];
+            let Some(q2) = after_q1.find('"') else {
+                break;
+            };
+            let expr = after_q1[..q2].trim();
+            if !expr.is_empty() && seen.insert(expr.to_owned()) {
+                out.push(expr.to_owned());
+            }
+            cursor = &after_q1[q2 + 1..];
+        }
+        rest = &after_paren[close + 1..];
+    }
+    out
+}
+
+/// Deferred augmentation of native LSP hover documentation (API 1.26 `HoverAppendProvider`).
+pub fn append_hover(
+    cache: &ProjectCache,
+    doc: &HoverDocumentation,
+    root: Option<&str>,
+    active_profile: Option<&str>,
+) -> Option<String> {
+    if !matches!(doc.language.as_str(), "java" | "kotlin") || doc.value.trim().is_empty() {
+        return None;
+    }
+    let model = root
+        .and_then(|r| cache.projects.get(r))
+        .or_else(|| cache.projects.values().next())?;
+
+    let active_label = active_profile.unwrap_or("default");
+    let mut lines: Vec<String> = Vec::new();
+
+    // 1. Resolve `${...}` property placeholders mentioned in native hover (e.g. `@Value("${...}")`)
+    let placeholders = extract_placeholder_keys(&doc.value);
+    if !placeholders.is_empty() {
+        let eff = model.effective_properties(active_profile);
+        let meta_idx = model.metadata_index();
+        for (key, default_val) in placeholders.into_iter().take(3) {
+            let rk = normalize_relaxed_key(&key);
+            let resolved = eff
+                .iter()
+                .find(|p| p.relaxed_key == rk)
+                .map(|p| {
+                    format!(
+                        "`{}` *(from `{}` [{}])*",
+                        p.masked_value, p.source_file, p.source_profile
+                    )
+                })
+                .or_else(|| default_val.as_deref().map(|d| format!("`{d}` *(default)*")))
+                .or_else(|| {
+                    meta_idx
+                        .get(&key)
+                        .and_then(|m| m.default_value.as_deref())
+                        .map(|d| format!("`{d}` *(metadata default)*"))
+                })
+                .unwrap_or_else(|| "*unresolved*".to_owned());
+            lines.push(format!(
+                "- **Spring Property** `{key}` (`{active_label}`): {resolved}"
+            ));
+        }
+    }
+
+    // 2. Evaluate `@Profile(...)` expressions mentioned in native hover
+    let profiles = extract_profile_expressions(&doc.value);
+    if !profiles.is_empty() {
+        let matched = profiles
+            .iter()
+            .any(|expr| profile_expression_matches(expr, active_profile));
+        let status = if matched { "active" } else { "inactive" };
+        lines.push(format!(
+            "- **Spring Profile** `@Profile({})`: **{status}** for `{active_label}`",
+            profiles.join(", ")
+        ));
+    }
+
+    // 3. Identify known indexed Spring Beans referenced by FQN or class name in native hover
+    let mut matched_beans: Vec<(bool, &crate::model::BeanDef)> = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+    for bean in model.all_beans() {
+        let fqn_hit =
+            bean.class_fqn.len() >= 3 && contains_whole_token(&doc.value, &bean.class_fqn);
+        let cls_hit =
+            bean.class_name.len() >= 3 && contains_whole_token(&doc.value, &bean.class_name);
+        if (fqn_hit || cls_hit) && seen_ids.insert(bean.id.clone()) {
+            matched_beans.push((fqn_hit, bean));
+        }
+    }
+    matched_beans.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.class_name.cmp(&b.1.class_name))
+            .then_with(|| a.1.name.cmp(&b.1.name))
+    });
+    for (_, bean) in matched_beans.into_iter().take(3) {
+        let mut details = vec![format!("{} `{}`", bean.stereotype.label(), bean.name)];
+        if bean.is_primary {
+            details.push("**[Primary]**".to_owned());
+        }
+        if !bean.scope.is_empty() && bean.scope != "singleton" {
+            details.push(format!("scope `{}`", bean.scope));
+        }
+        if !bean.profiles.is_empty() {
+            let status = if bean_matches_profile(bean, active_profile) {
+                "active"
+            } else {
+                "inactive"
+            };
+            details.push(format!(
+                "@Profile({}) — {status} for `{active_label}`",
+                bean.profiles.join(", ")
+            ));
+        }
+        lines.push(format!(
+            "- **Spring Bean** `{}`: {}",
+            bean.class_name,
+            details.join(" · ")
+        ));
+    }
+
+    if lines.is_empty() {
+        None
+    } else {
+        Some(format!("#### Spring\n\n{}", lines.join("\n")))
+    }
 }
 
 #[cfg(test)]

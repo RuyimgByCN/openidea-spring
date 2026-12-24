@@ -51,6 +51,7 @@ use openidea_plugin::diagnostics::{Diagnostic, DiagnosticsProvider, Document as 
 use openidea_plugin::endpoints::{Endpoint, EndpointsProvider};
 use openidea_plugin::file_actions::{FileAction, FileActions};
 use openidea_plugin::hover::{Document as HoverDoc, Hover, HoverProvider};
+use openidea_plugin::hover_append::{HoverAppendProvider, HoverDocumentation};
 use openidea_plugin::indexing::{Document as IndexDoc, DocumentIndexer, Edges};
 use openidea_plugin::inlay_hints::{InlayHint, InlayHints};
 use openidea_plugin::language_features::{
@@ -58,16 +59,16 @@ use openidea_plugin::language_features::{
 };
 use openidea_plugin::providers::{
     CodeAction, CompletionItem, CompletionList, CompletionResolveProvider, Document as ProviderDoc,
-    LineMarker, Providers, ResolvableCompletionItem, ResolvableCompletionList,
+    InlineSuggestion, LineMarker, Providers, ResolvableCompletionItem, ResolvableCompletionList,
 };
 use openidea_plugin::search::{SearchPage, SearchProvider};
 use openidea_plugin::views::{TabBadge, TabPlacement, View, ViewEvent, Viewport, Views, WebTab};
 use openidea_plugin::{
-    ActionableDecoration, CardAction, ConsoleLinkRule, ContentDiff, ContentTab, Context,
-    DatabaseTableRef, DecorationColors, Error, Event, EventKind, Invocation, Location,
-    NotificationAction, NotificationLevel, PickItem, Plugin, Position, Project, Range,
-    RunAnything, RunAnythingItem, StatusItem, StatusMenuEntry, SubscriptionOptions, host,
-    register_plugin,
+    Appearance, CardAction, ConsoleLinkRule, ContentDiff, ContentTab, Context, DatabaseTableRef,
+    DecorationColors, DecorationFont, DecorationFontStyle, Error, Event, EventKind,
+    FontDecoration, Invocation, Location, NotificationAction, NotificationLevel, PickItem, Plugin,
+    Position, Project, Range, RunAnything, RunAnythingItem, StatusItem, StatusMenuEntry,
+    SubscriptionOptions, host, register_plugin,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -92,6 +93,8 @@ pub struct SpringPlugin {
     host_api: Option<HostApiVersion>,
     last_hotswap: Option<Value>,
     open_web_tabs: BTreeSet<String>,
+    index_tasks: BTreeMap<String, host::Task>,
+    cancelled_index_tasks: BTreeSet<String>,
 }
 
 fn is_valid_java_package(pkg: &str) -> bool {
@@ -266,6 +269,41 @@ impl SpringPlugin {
         host::setting_string("defaultProfile").filter(|s| !s.trim().is_empty())
     }
 
+    fn detached_index_task_id(root: &str) -> String {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in root.as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        format!("spring-index-{h:016x}")
+    }
+
+    fn sync_detached_index_task(&mut self, root: &str) {
+        let task_id = Self::detached_index_task_id(root);
+        let is_partial = self
+            .cache
+            .projects
+            .get(root)
+            .is_some_and(|m| m.scan_partial);
+        if is_partial && !self.cancelled_index_tasks.contains(&task_id) {
+            if !self.index_tasks.contains_key(&task_id)
+                && let Ok(task) = host::begin_detached_task(&task_id, "Indexing Spring project…")
+            {
+                self.index_tasks.insert(task_id.clone(), task);
+            }
+            if let Some(task) = self.index_tasks.get(&task_id) {
+                let done = self
+                    .cache
+                    .projects
+                    .get(root)
+                    .map_or(0, |m| m.files.len() as u32);
+                task.report(done, None, Some("Partial index — continuing on next pass"));
+            }
+        } else {
+            self.index_tasks.remove(&task_id);
+        }
+    }
+
     fn ensure_project_scanned(
         &mut self,
         project: &Project,
@@ -276,10 +314,15 @@ impl SpringPlugin {
             .root()
             .unwrap_or_else(|_| self.last_project_root.clone().unwrap_or_default());
         self.last_project_root = Some(root.clone());
+        let task_id = Self::detached_index_task_id(&root);
+        if force {
+            self.cancelled_index_tasks.remove(&task_id);
+        }
         let needs_scan = force || self.cache.projects.get(&root).is_none_or(|m| !m.scanned);
         if needs_scan {
             let prof = self.active_profile_for_root(Some(&root));
             scan_project(&mut self.cache, project, prof.as_deref(), show_task, force);
+            self.sync_detached_index_task(&root);
         }
         root
     }
@@ -696,15 +739,19 @@ impl SpringPlugin {
         }
         let prof = self.doc_profile_without_scan(path);
         let Some(model) = self.cache.model_for_doc(path, language, text, prof.as_deref()) else {
-            let _ = host::set_actionable_decorations(path, "spring-inactive-profile", &[]);
+            let _ = host::set_font_decorations(path, "spring-inactive-profile", &[]);
             return;
         };
         let Some(facts) = model.files.get(path) else {
-            let _ = host::set_actionable_decorations(path, "spring-inactive-profile", &[]);
+            let _ = host::set_font_decorations(path, "spring-inactive-profile", &[]);
             return;
         };
         let zh = is_zh();
         let active_label = prof.as_deref().unwrap_or("default");
+        let muted_fg = match host::appearance() {
+            Appearance::Light => "#6b7280",
+            Appearance::Dark => "#9ca3af",
+        };
         let mut items = Vec::new();
         for b in &facts.beans {
             if !b.profiles.is_empty() && !bean_matches_profile(b, prof.as_deref()) {
@@ -721,7 +768,7 @@ impl SpringPlugin {
                 } else {
                     format!("Activate `{target_prof}`")
                 };
-                items.push(ActionableDecoration {
+                items.push(FontDecoration {
                     range: b.name_range,
                     style: "muted".to_owned(),
                     hover: Some(format!(
@@ -734,7 +781,7 @@ impl SpringPlugin {
                         b.profiles.join(", ")
                     )),
                     colors: Some(DecorationColors {
-                        foreground: Some("#888888".to_owned()),
+                        foreground: Some(muted_fg.to_owned()),
                         background: None,
                     }),
                     actions: vec![CardAction {
@@ -748,10 +795,14 @@ impl SpringPlugin {
                             Some(target_prof.to_owned())
                         },
                     }],
+                    font: Some(DecorationFont {
+                        style: Some(DecorationFontStyle::Italic),
+                        ..DecorationFont::default()
+                    }),
                 });
             }
         }
-        let _ = host::set_actionable_decorations(path, "spring-inactive-profile", &items);
+        let _ = host::set_font_decorations(path, "spring-inactive-profile", &items);
     }
 
     fn cmd_generate_jpa_entity(
@@ -2381,6 +2432,9 @@ impl Plugin for SpringPlugin {
                     }
                 }
                 Event::ProjectClosed(closed_root) => {
+                    let task_id = Self::detached_index_task_id(closed_root);
+                    self.index_tasks.remove(&task_id);
+                    self.cancelled_index_tasks.remove(&task_id);
                     self.cache.projects.remove(closed_root);
                     if self.last_project_root.as_deref() == Some(closed_root.as_str()) {
                         self.last_project_root = None;
@@ -2390,6 +2444,14 @@ impl Plugin for SpringPlugin {
                     if self.cache.projects.is_empty() {
                         self.discovered_run_urls.clear();
                         self.discovered_run_profiles.clear();
+                    }
+                }
+                Event::Other { kind, data } if kind == "task-cancelled" => {
+                    let task_id = serde_json::from_str::<String>(data)
+                        .unwrap_or_else(|_| data.trim().trim_matches('"').to_owned());
+                    if !task_id.is_empty() {
+                        self.index_tasks.remove(&task_id);
+                        self.cancelled_index_tasks.insert(task_id);
                     }
                 }
                 Event::Other { kind, .. } if kind == "settings-changed" => {
@@ -2922,6 +2984,18 @@ impl Providers for SpringPlugin {
         providers::completion_list(&mut self.cache, doc, at, trigger, prof.as_deref())
     }
 
+    fn inline_completions(
+        &mut self,
+        doc: &ProviderDoc,
+        at: Position,
+    ) -> Vec<InlineSuggestion> {
+        if !should_index_path(&doc.path) {
+            return Vec::new();
+        }
+        let prof = self.doc_profile(&doc.path, &doc.language, &doc.text);
+        providers::inline_completions(&mut self.cache, doc, at, prof.as_deref())
+    }
+
     fn code_actions(&mut self, doc: &ProviderDoc, selection: Range) -> Vec<CodeAction> {
         if !should_index_path(&doc.path) {
             return Vec::new();
@@ -2999,6 +3073,14 @@ impl HoverProvider for SpringPlugin {
         }
         let prof = self.doc_profile(&doc.path, &doc.language, &doc.text);
         hover_inlay::hover(&mut self.cache, doc, at, prof.as_deref(), is_zh())
+    }
+}
+
+impl HoverAppendProvider for SpringPlugin {
+    fn append_hover(&mut self, doc: &HoverDocumentation) -> Option<String> {
+        let root = self.current_root();
+        let prof = self.active_profile_for_root(root.as_deref());
+        hover_inlay::append_hover(&self.cache, doc, root.as_deref(), prof.as_deref())
     }
 }
 
@@ -3261,15 +3343,17 @@ fn extract_context_path_from_boot_log(line: &str) -> String {
 #[allow(dead_code)]
 fn _keep_unused_imports(_: BTreeSet<String>) {}
 
-// Keep `providers` and `completion_list` ordered so wit-bindgen 0.63 emits
-// `editor-providers` metadata before `completion-list-exports` during linking.
+// Keep `providers` before `completion_list` and `inline_completions` so wit-bindgen
+// emits `editor-providers` metadata before extension worlds during linking.
 register_plugin!(
     SpringPlugin,
     views,
     details,
     indexing,
     hover,
+    hover_append,
     providers,
+    inline_completions,
     inlay_hints,
     diagnostics,
     endpoints,
@@ -4398,12 +4482,16 @@ public interface RemoteClient {
         assert!(!mock.console_links().is_empty());
 
         plugin.sync_profile_decorations(file, "java", java_src);
-        let act = mock.actionable_decorations();
-        let decs = act
+        let decs_map = mock.font_decorations();
+        let decs = decs_map
             .get(&("spring-inactive-profile".into(), file.into()))
-            .expect("actionable profile decoration missing");
+            .expect("font profile decoration missing");
         assert_eq!(decs[0].actions[0].command, "switch-profile");
         assert_eq!(decs[0].actions[0].argument.as_deref(), Some("prod"));
+        assert_eq!(
+            decs[0].font.as_ref().and_then(|f| f.style),
+            Some(DecorationFontStyle::Italic)
+        );
 
         plugin
             .run_command("switch-profile", &mock.invocation(), Some("prod"))
@@ -4743,5 +4831,244 @@ public interface RemoteClient {
         let config_tab = web_tabs.get(&("spring-tab".into(), "spring:config".into())).unwrap();
         assert!(config_tab.badge.is_some());
         assert!(config_tab.badge_tooltip.as_deref().unwrap().len() <= 128);
+    }
+
+    #[test]
+    fn api_126_hover_append_augments_bean_value_and_profile_docs() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "code.semantics",
+        ]);
+        mock.set_project_root(Some("/project"));
+        let svc_file = "/project/src/main/java/com/example/BillingService.java";
+        let svc_src = concat!(
+            "package com.example;\n",
+            "import org.springframework.context.annotation.Profile;\n",
+            "import org.springframework.stereotype.Service;\n",
+            "@Service\n",
+            "@Profile(\"prod\")\n",
+            "public class BillingService {}\n",
+        );
+        let props_file = "/project/src/main/resources/application-prod.properties";
+        let props_src = "app.billing.currency=USD\n";
+        mock.add_file(svc_file, svc_src);
+        mock.add_file(props_file, props_src);
+
+        let mut plugin = SpringPlugin::default();
+        plugin.activate(&mock.context("ruyimg.spring")).unwrap();
+        plugin
+            .cache
+            .update_file("/project", svc_file, "java", svc_src, Some("prod"));
+        plugin
+            .cache
+            .update_file("/project", props_file, "properties", props_src, Some("prod"));
+        plugin.active_profiles.insert("/project".into(), "prod".into());
+
+        let doc = HoverDocumentation {
+            language: "java".into(),
+            kind: "markdown".into(),
+            value: "```java\n@Value(\"${app.billing.currency}\")\n@Profile(\"prod\")\ncom.example.BillingService\n```".into(),
+        };
+        let appended = plugin
+            .append_hover(&doc)
+            .expect("expected Spring hover augmentation");
+        assert!(appended.contains("app.billing.currency"));
+        assert!(appended.contains("USD"));
+        assert!(appended.contains("@Profile(prod)"));
+        assert!(appended.contains("active"));
+        assert!(appended.contains("BillingService"));
+        assert!(appended.contains("@Service"));
+
+        let unrelated = HoverDocumentation {
+            language: "java".into(),
+            kind: "plaintext".into(),
+            value: "java.lang.String".into(),
+        };
+        assert!(plugin.append_hover(&unrelated).is_none());
+    }
+
+    #[test]
+    fn api_126_inline_completions_suggest_jpa_queries_and_boot_config() {
+        let mock = MockHost::install().with_capabilities(&["project.read", "editor.read"]);
+        mock.set_project_root(Some("/project"));
+
+        let entity_file = "/project/src/main/java/com/example/User.java";
+        let entity_src = concat!(
+            "package com.example;\n",
+            "import jakarta.persistence.Entity;\n",
+            "@Entity\n",
+            "public class User {\n",
+            "    private Long id;\n",
+            "    private String email;\n",
+            "    private String username;\n",
+            "}\n",
+        );
+        let repo_file = "/project/src/main/java/com/example/UserRepository.java";
+        let repo_src = concat!(
+            "package com.example;\n",
+            "import org.springframework.data.jpa.repository.JpaRepository;\n",
+            "public interface UserRepository extends JpaRepository<User, Long> {\n",
+            "    findBy\n",
+            "}\n",
+        );
+        mock.add_file(entity_file, entity_src);
+        mock.add_file(repo_file, repo_src);
+
+        let mut plugin = SpringPlugin::default();
+        plugin.activate(&mock.context("ruyimg.spring")).unwrap();
+        plugin
+            .cache
+            .update_file("/project", entity_file, "java", entity_src, None);
+
+        let jpa_doc = ProviderDoc {
+            path: repo_file.into(),
+            language: "java".into(),
+            version: 1,
+            text: repo_src.into(),
+        };
+        let jpa_suggestions = plugin.inline_completions(&jpa_doc, Position::new(3, 10));
+        assert!(
+            jpa_suggestions.len() >= 2,
+            "expected multi-variant JPA ghost text, got {jpa_suggestions:?}"
+        );
+        assert!(
+            jpa_suggestions
+                .iter()
+                .any(|s| s.insert_text.contains("findByEmail(String email)"))
+        );
+        assert!(
+            jpa_suggestions
+                .iter()
+                .any(|s| s.insert_text.contains("findByUsername(String username)"))
+        );
+
+        let props_file = "/project/src/main/resources/application.properties";
+        let props_doc = ProviderDoc {
+            path: props_file.into(),
+            language: "properties".into(),
+            version: 1,
+            text: "server.po".into(),
+        };
+        let prop_suggestions = plugin.inline_completions(&props_doc, Position::new(0, 9));
+        assert!(
+            prop_suggestions
+                .iter()
+                .any(|s| s.insert_text.starts_with("rt=")),
+            "expected server.port ghost text, got {prop_suggestions:?}"
+        );
+    }
+
+    #[test]
+    fn api_126_appearance_aware_font_decorations_and_clear() {
+        let mock = MockHost::install().with_capabilities(&["project.read", "editor.read"]);
+        mock.set_project_root(Some("/project"));
+        let java_src = concat!(
+            "package com.example;\n",
+            "import org.springframework.context.annotation.Profile;\n",
+            "import org.springframework.stereotype.Service;\n",
+            "@Service\n",
+            "@Profile(\"prod\")\n",
+            "public class ProdOnlyService {}\n",
+        );
+        let file = "/project/src/main/java/com/example/ProdOnlyService.java";
+        mock.add_file(file, java_src);
+
+        let mut plugin = SpringPlugin::default();
+        plugin.activate(&mock.context("ruyimg.spring")).unwrap();
+
+        // Light theme
+        mock.set_appearance(Appearance::Light);
+        plugin.sync_profile_decorations(file, "java", java_src);
+        let light_decs = mock
+            .font_decorations()
+            .get(&("spring-inactive-profile".into(), file.into()))
+            .cloned()
+            .expect("light font decoration missing");
+        assert_eq!(
+            light_decs[0]
+                .colors
+                .as_ref()
+                .and_then(|c| c.foreground.as_deref()),
+            Some("#6b7280")
+        );
+        assert_eq!(
+            light_decs[0].font.as_ref().and_then(|f| f.style),
+            Some(DecorationFontStyle::Italic)
+        );
+        assert_eq!(light_decs[0].actions[0].command, "switch-profile");
+
+        // Dark theme
+        mock.set_appearance(Appearance::Dark);
+        plugin.sync_profile_decorations(file, "java", java_src);
+        let dark_decs = mock
+            .font_decorations()
+            .get(&("spring-inactive-profile".into(), file.into()))
+            .cloned()
+            .expect("dark font decoration missing");
+        assert_eq!(
+            dark_decs[0]
+                .colors
+                .as_ref()
+                .and_then(|c| c.foreground.as_deref()),
+            Some("#9ca3af")
+        );
+
+        // Activate matching profile -> decorations cleared
+        plugin.active_profiles.insert("/project".into(), "prod".into());
+        plugin.sync_profile_decorations(file, "java", java_src);
+        assert!(
+            mock.font_decorations()
+                .get(&("spring-inactive-profile".into(), file.into()))
+                .is_none_or(Vec::is_empty)
+        );
+    }
+
+    #[test]
+    fn api_126_call_budget_yields_cleanly_and_detached_task_cancels() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "events",
+        ]);
+        mock.set_project_root(Some("/big-project"));
+        let svc_file = "/big-project/src/main/java/com/example/BigSvc.java";
+        mock.add_file(
+            svc_file,
+            "package com.example;\n@Service\npublic class BigSvc {}\n",
+        );
+
+        let mut plugin = SpringPlugin::default();
+        plugin.activate(&mock.context("ruyimg.spring")).unwrap();
+
+        // Low call budget forces scan_project to yield immediately with scan_partial = true
+        mock.set_call_budget(Some(50), 100);
+        let proj = host::projects().unwrap().into_iter().next().unwrap();
+        let root = plugin.ensure_project_scanned(&proj, true, false);
+        assert_eq!(root, "/big-project");
+        assert!(plugin.cache.projects[&root].scan_partial);
+
+        let task_id = SpringPlugin::detached_index_task_id(&root);
+        assert!(
+            plugin.index_tasks.contains_key(&task_id),
+            "expected detached index task to be held while scan is partial"
+        );
+
+        // Cancelling the detached task via `task-cancelled` releases the handle cleanly
+        plugin.handle_events(
+            &[Event::Other {
+                kind: "task-cancelled".into(),
+                data: serde_json::to_string(&task_id).unwrap(),
+            }],
+            &mock.invocation(),
+        );
+        assert!(!plugin.index_tasks.contains_key(&task_id));
+        assert!(plugin.cancelled_index_tasks.contains(&task_id));
+
+        // With ample budget and force=true, full scan completes and clears scan_partial
+        mock.set_call_budget(None, 5000);
+        plugin.ensure_project_scanned(&proj, true, false);
+        assert!(!plugin.cache.projects[&root].scan_partial);
+        assert!(!plugin.index_tasks.contains_key(&task_id));
     }
 }

@@ -1,3 +1,11 @@
+## 0.5.0 (OpenIDEA API 1.26)
+
+- Upgraded to OpenIDEA API 1.26 (`engines.openidea = "^1.26"`).
+- Added `hover-append` Spring Bean, `@Value`, and `@Profile` summaries appended directly to language server hover popups.
+- Added multi-variant `inline-completion` ghost text suggestions for Spring Data JPA derived queries and Spring Boot configuration files.
+- Upgraded inactive `@Profile` editor decorations to theme-aware italic `set_font_decorations`.
+- Adopted `call_budget` and `begin_detached_task` for responsive background project indexing.
+
 ## 0.4.3 (OpenIDEA v0.1.61 / API 1.24)
 
 - Assigned distinct OpenIDEA built-in icons (`refresh`, `open-in-tool-window`, `web`, `eyedropper`) to the `services.toolbar` and `runConsole.toolbar` commands so toolbar buttons no longer repeat the plugin icon.

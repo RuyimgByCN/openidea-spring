@@ -1,17 +1,17 @@
 id = "ruyimg.spring"
 name = "Spring & Spring Boot"
-version = "0.4.3"
+version = "0.5.0"
 description = "IntelliJ IDEA-aligned Spring & Spring Boot developer suite for OpenIDEA (zero duplication of built-in IDE Spring features): Bean DI index & interactive Dependency Graph, Core/Web/Data/Config/SpEL/Cron inspections & quick fixes, Constructor Injection refactoring, Spring Boot Config completion/hover/profile diff/YAML↔Properties converter, WebFlux & @HttpExchange endpoints, Spring Data JPA derived query engine & @Query SQL injection, 6-field Cron explainer, Services tool window, Actuator monitor, optional pure-Java Runtime Probe Agent, Console log highlighting, Datasource sync, and Spring templates."
 description-file = "DESCRIPTION.md"
 authors = ["ruyimg"]
 homepage = "https://github.com/RuyimgByCN/openidea-spring"
 license = "Apache-2.0"
-change-notes = "0.4.3 — Assign distinct OpenIDEA built-in icons (refresh, open-in-tool-window, web, eyedropper) to the services.toolbar and runConsole.toolbar commands so toolbar buttons no longer repeat the plugin icon."
+change-notes = "0.5.0 — Upgraded to OpenIDEA API 1.26: hover-append Spring Bean / @Value / @Profile summaries, multi-variant inline-completion ghost text for JPA derived queries & Boot config, theme-aware italic set_font_decorations for inactive @Profile, and call_budget + begin_detached_task project indexing."
 change-notes-file = "CHANGELOG.md"
 categories = ["frameworks", "tools"]
 icon = "icons/spring.svg"
 icon-dark = "icons/spring_dark.svg"
-engines.openidea = "^1.24"
+engines.openidea = "^1.26"
 wasm = "dist/plugin.wasm"
 activation = [
   "on-view:spring",
@@ -145,10 +145,12 @@ files = ["**/*.java", "**/*.kt"]
 [[contributes.providers]]
 kinds = [
   "completion",
+  "inline-completion",
   "definition",
   "line-markers",
   "code-actions",
   "hover",
+  "hover-append",
   "inlay-hints",
   "diagnostics",
   "implementation",
@@ -161,6 +163,7 @@ languages = ["java", "kotlin"]
 [[contributes.providers]]
 kinds = [
   "completion",
+  "inline-completion",
   "definition",
   "line-markers",
   "code-actions",
